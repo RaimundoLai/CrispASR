@@ -610,6 +610,11 @@ enum GqaMode {
     GQA_MANUAL_CONT = 0,   // reshape_4d / repeat_4d / reshape_3d + ggml_cont
     GQA_MANUAL_NOCONT = 1, // reshape_4d / repeat_4d / reshape_3d, no final cont
     GQA_NATIVE = 2,        // no expansion; flash_attn_ext handles GQA itself
+    // No expansion on either path: flash_attn_ext handles GQA itself, and the eager path
+    // relies on ggml_mul_mat broadcasting src0 over dim 2 (query head h reads KV head
+    // h / n_kv_grp, the HF repeat_kv grouping). Saves a repeat + cont of the whole K/V
+    // history per layer and step. Opt-in per backend, so existing graphs are unchanged.
+    GQA_BROADCAST = 3,
 };
 
 struct KvSelfAttnParams {
@@ -656,6 +661,11 @@ struct KvSelfAttnParams {
     // flash_attn_ext perf path for every other (non-sensitive) backend. Env
     // CRISPASR_CORE_ATTN_EAGER_F32 overrides per-run for A/B testing.
     bool eager_f32_attn = false;
+    // YaRN: ggml includes its logarithmic magnitude correction when ext_factor
+    // is nonzero. Callers must compensate a model-specific attention factor.
+    float rope_freq_scale = 1.0f;
+    float rope_ext_factor = 0.0f;
+    float rope_attn_factor = 1.0f;
 };
 
 // KV-cached self-attention. Writes the new K/V into the persistent cache
@@ -821,10 +831,9 @@ static inline ggml_tensor* kv_self_attn(ggml_context* ctx0, ggml_cgraph* gf, ggm
     if (p.rope_theta > 0.0f) {
         const int n_rot = p.n_rot > 0 ? p.n_rot : hd;
         Q = ggml_rope_ext(ctx0, Q, positions, p.rope_freq_factors, n_rot, p.rope_type, p.n_ctx_orig, p.rope_theta,
-                          /*freq_scale*/ 1.0f, /*ext_factor*/ 0.0f,
-                          /*attn_factor*/ 1.0f, p.rope_beta_fast, p.rope_beta_slow);
-        K = ggml_rope_ext(ctx0, K, positions, p.rope_freq_factors, n_rot, p.rope_type, p.n_ctx_orig, p.rope_theta, 1.0f,
-                          0.0f, 1.0f, p.rope_beta_fast, p.rope_beta_slow);
+                          p.rope_freq_scale, p.rope_ext_factor, p.rope_attn_factor, p.rope_beta_fast, p.rope_beta_slow);
+        K = ggml_rope_ext(ctx0, K, positions, p.rope_freq_factors, n_rot, p.rope_type, p.n_ctx_orig, p.rope_theta,
+                          p.rope_freq_scale, p.rope_ext_factor, p.rope_attn_factor, p.rope_beta_fast, p.rope_beta_slow);
     }
 
     // ---- Permute new K/V to (hd, T, n_kv) for cache write ----
@@ -914,7 +923,7 @@ static inline ggml_tensor* kv_self_attn(ggml_context* ctx0, ggml_cgraph* gf, ggm
     // per-backend Vulkan plumbing needed). Scoped to exactly the crash
     // condition so Metal/CPU and the GQA_NATIVE / MHA / quantized / F32-cache
     // paths stay bit-identical even on Vulkan.
-    const bool gqa_manual_repeat = (p.gqa_mode != GQA_NATIVE) && (grp > 1);
+    const bool gqa_manual_repeat = (p.gqa_mode != GQA_NATIVE) && (p.gqa_mode != GQA_BROADCAST) && (grp > 1);
     const bool kv_f16_repeat_on_vulkan = gqa_manual_repeat && (kv_k->type == GGML_TYPE_F16) && kv_k->buffer && [&]() {
         const char* bn = ggml_backend_buft_name(ggml_backend_buffer_get_type(kv_k->buffer));
         return bn && std::strstr(bn, "Vulkan") != nullptr;
@@ -926,7 +935,7 @@ static inline ggml_tensor* kv_self_attn(ggml_context* ctx0, ggml_cgraph* gf, ggm
     ggml_tensor* Vfull = need_dequant_v ? ggml_cast(ctx0, v_layer_view, GGML_TYPE_F32) : ggml_cont(ctx0, v_layer_view);
 
     // ---- GQA expansion ----
-    if (p.gqa_mode != GQA_NATIVE && grp > 1) {
+    if (gqa_manual_repeat) {
         ggml_tensor* K4 = ggml_reshape_4d(ctx0, Kfull, hd, Lk, 1, n_kv);
         ggml_tensor* V4 = ggml_reshape_4d(ctx0, Vfull, hd, Lk, 1, n_kv);
         K4 = ggml_repeat_4d(ctx0, K4, hd, Lk, grp, n_kv);
@@ -973,7 +982,7 @@ static inline ggml_tensor* kv_self_attn(ggml_context* ctx0, ggml_cgraph* gf, ggm
     // (online) softmax, it computes the whole score row before normalizing, so at a
     // near-degenerate (attention-sink) softmax it can land on a different side of a
     // sub-ε tie — the candidate mechanism for the MOSS-TTS-Local 4B layer-10
-    // divergence (#249). ggml_mul_mat_set_prec(F32) additionally forces F32 score
+    // divergence (#249). ggml_prec_set_acc(F32) additionally forces F32 score
     // accumulation on CUDA/Metal (a no-op on CPU, which is already F32). ----
     // env overrides the per-call param: unset -> use p.eager_f32_attn; 0/1 forces.
     static const int s_eager_env = []() {
@@ -986,7 +995,7 @@ static inline ggml_tensor* kv_self_attn(ggml_context* ctx0, ggml_cgraph* gf, ggm
     ggml_tensor* attn;
     if (use_eager) {
         ggml_tensor* scores = ggml_mul_mat(ctx0, Kfull, Q); // (Lk, T, n_q)
-        ggml_mul_mat_set_prec(scores, GGML_PREC_F32);
+        ggml_prec_set_acc(scores, GGML_PREC_F32);
         scores = ggml_soft_max_ext(ctx0, scores, causal_mask, p.attn_scale, 0.0f);
         ggml_tensor* Vt = ggml_cont(ctx0, ggml_transpose(ctx0, Vfull)); // (Lk, hd, n_q)
         attn = ggml_mul_mat(ctx0, Vt, scores);                          // (hd, T, n_q) = [d, query, head]

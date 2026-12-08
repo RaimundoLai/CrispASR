@@ -9,6 +9,7 @@
 #include "align.h"
 #include "canary_ctc.h"
 #include "core/align_labels.h"
+#include "core/ctc_windows.h"
 #include "core/align_sentinel.h" // §W3 collapse detection
 #include "core/uroman.h"
 #include "gguf.h"
@@ -22,6 +23,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <memory>
+#include <limits>
 #include <string>
 #include <utility>
 
@@ -467,6 +470,15 @@ std::vector<CrispasrAlignedWord> align_wav2vec2_ctc(const std::string& model_pat
 
 } // namespace
 
+// The Qwen3 forced-aligner path is chosen by filename. Upstream names the
+// Ultra checkpoint "Qwen3-ForcedAligner-Ultra" (no hyphen), so accept that
+// spelling too; a miss silently routes to the CTC aligner (#579).
+bool crispasr_aligner_is_qwen3_forced_aligner(const std::string& aligner_model) {
+    return path_contains_ci(aligner_model, "forced-aligner") || path_contains_ci(aligner_model, "forcedaligner") ||
+           path_contains_ci(aligner_model, "forced_aligner") || path_contains_ci(aligner_model, "qwen3-fa") ||
+           path_contains_ci(aligner_model, "qwen3-forced");
+}
+
 std::vector<std::string> crispasr_tokenise_align_words(const std::string& text) {
     return tokenise_words(text);
 }
@@ -685,30 +697,80 @@ static void align_sentinel_check(std::vector<CrispasrAlignedWord>& words, int n_
 static std::vector<CrispasrAlignedWord> align_words_impl(const std::string& aligner_model,
                                                          const std::string& transcript, const float* samples,
                                                          int n_samples, int64_t t_offset_cs, int n_threads,
-                                                         bool* out_load_failed);
+                                                         bool* out_load_failed, int chunk_seconds);
 
 std::vector<CrispasrAlignedWord> crispasr_align_words(const std::string& aligner_model, const std::string& transcript,
                                                       const float* samples, int n_samples, int64_t t_offset_cs,
-                                                      int n_threads, bool* out_load_failed) {
-    std::vector<CrispasrAlignedWord> out =
-        align_words_impl(aligner_model, transcript, samples, n_samples, t_offset_cs, n_threads, out_load_failed);
+                                                      int n_threads, bool* out_load_failed, int chunk_seconds) {
+    std::vector<CrispasrAlignedWord> out = align_words_impl(aligner_model, transcript, samples, n_samples, t_offset_cs,
+                                                            n_threads, out_load_failed, chunk_seconds);
     align_sentinel_check(out, n_samples, t_offset_cs);
     return out;
+}
+
+bool crispasr_align_words_ultra(const std::string& aligner_model, const std::string& head_model,
+                                const std::string& transcript, const float* samples, int n_samples, int n_threads,
+                                std::vector<CrispasrUltraAlignedWord>& output) {
+    if (aligner_model.empty() || head_model.empty() || transcript.empty() || !samples || n_samples <= 0 ||
+        n_samples > QWEN3_FA_MAX_CHUNK_SAMPLES || !crispasr_aligner_is_qwen3_forced_aligner(aligner_model))
+        return false;
+    for (int i = 0; i < n_samples; ++i)
+        if (!std::isfinite(samples[i]))
+            return false;
+    try {
+        const auto words = tokenise_words(transcript);
+        const auto display = tokenise_display_words(transcript);
+        if (words.empty() || words.size() > 8192 || display.size() != words.size())
+            return false;
+        std::vector<const char*> pointers;
+        pointers.reserve(words.size());
+        for (const auto& word : words)
+            pointers.push_back(word.c_str());
+        std::vector<double> start(words.size()), end(words.size());
+        std::lock_guard<std::mutex> lock(g_aligner_cache_mtx);
+        if (g_aligner_cache_type != AlignerType::Qwen3FA || g_aligner_cache_path != aligner_model)
+            aligner_cache_free_locked();
+        auto* ctx = static_cast<qwen3_asr_context*>(g_aligner_cache_ctx);
+        if (!ctx) {
+            auto params = qwen3_asr_context_default_params();
+            params.n_threads = n_threads > 0 ? n_threads : 4;
+            params.verbosity = 0;
+            ctx = qwen3_asr_init_from_file(aligner_model.c_str(), params);
+            if (!ctx)
+                return false;
+            g_aligner_cache_ctx = ctx;
+            g_aligner_cache_path = aligner_model;
+            g_aligner_cache_type = AlignerType::Qwen3FA;
+        }
+        if (qwen3_asr_lm_head_dim(ctx) == 0 || qwen3_asr_lm_head_dim(ctx) > 10000) {
+            aligner_cache_free_locked();
+            return false;
+        }
+        if (qwen3_asr_align_words_ultra(ctx, samples, n_samples, pointers.data(), static_cast<int>(words.size()),
+                                        head_model.c_str(), start.data(), end.data()) != 0)
+            return false;
+        std::vector<CrispasrUltraAlignedWord> result;
+        result.reserve(words.size());
+        for (size_t i = 0; i < words.size(); ++i)
+            result.push_back({display[i], start[i], end[i]});
+        output = std::move(result);
+        return true;
+    } catch (...) {
+        return false;
+    }
 }
 
 static std::vector<CrispasrAlignedWord> align_words_impl(const std::string& aligner_model,
                                                          const std::string& transcript, const float* samples,
                                                          int n_samples, int64_t t_offset_cs, int n_threads,
-                                                         bool* out_load_failed) {
+                                                         bool* out_load_failed, int chunk_seconds) {
     std::vector<CrispasrAlignedWord> out;
     if (out_load_failed)
         *out_load_failed = false;
-    if (aligner_model.empty() || transcript.empty() || !samples || n_samples <= 0)
+    if (aligner_model.empty() || transcript.empty() || !samples || n_samples <= 0 || chunk_seconds < 0)
         return out;
 
-    const bool is_qwen3_fa = path_contains_ci(aligner_model, "forced-aligner") ||
-                             path_contains_ci(aligner_model, "qwen3-fa") ||
-                             path_contains_ci(aligner_model, "qwen3-forced");
+    const bool is_qwen3_fa = crispasr_aligner_is_qwen3_forced_aligner(aligner_model);
 
     const bool is_wav2vec2 = !is_qwen3_fa && is_wav2vec2_aligner_model(aligner_model, gguf_architecture(aligner_model));
 
@@ -795,14 +857,42 @@ static std::vector<CrispasrAlignedWord> align_words_impl(const std::string& alig
 
     float* ctc_logits = nullptr;
     int T_ctc = 0, V_ctc = 0;
-    int rc = canary_ctc_compute_logits(actx, samples, n_samples, &ctc_logits, &T_ctc, &V_ctc);
+    std::vector<float> window_logits;
+    int rc = 0;
+    const int frame_cs = canary_ctc_frame_dur_cs(actx);
+    const int64_t core_frames = frame_cs > 0 ? int64_t(chunk_seconds) * 100 / frame_cs : 0;
+    const bool windowed = chunk_seconds > 0 && int64_t(n_samples) > int64_t(chunk_seconds) * 16000;
+    if (windowed) {
+        if (frame_cs <= 0 || frame_cs > 1000 || core_frames <= 0 || core_frames > std::numeric_limits<int>::max())
+            return out;
+        fprintf(stderr, "crispasr[aligner]: bounded CTC encoder: %ds cores + 2s context; global transcript alignment\n",
+                chunk_seconds);
+        rc = core_ctc_windows::compute(
+            samples, n_samples, frame_cs * 160, int(core_frames), std::max(1, 200 / frame_cs),
+            [&](const float* pcm, int count, std::vector<float>& rows, int& t, int& v) {
+                float* raw = nullptr;
+                const int status = canary_ctc_compute_logits(actx, pcm, count, &raw, &t, &v);
+                std::unique_ptr<float, decltype(&free)> owned(raw, &free);
+                if (status != 0)
+                    return status;
+                if (!raw || t <= 0 || v <= 0 || size_t(t) > rows.max_size() / size_t(v))
+                    return -1;
+                rows.assign(raw, raw + size_t(t) * size_t(v));
+                return 0;
+            },
+            window_logits, T_ctc, V_ctc);
+        ctc_logits = window_logits.data();
+    } else {
+        rc = canary_ctc_compute_logits(actx, samples, n_samples, &ctc_logits, &T_ctc, &V_ctc);
+    }
+    // Windowed logits are vector-owned; the unchanged short path is malloc-owned.
+    std::unique_ptr<float, decltype(&free)> owned_logits(windowed ? nullptr : ctc_logits, &free);
     if (rc != 0) {
         fprintf(stderr, "crispasr[aligner]: compute_logits failed (rc=%d)\n", rc);
         return out;
     }
 
     if (label_words.empty()) {
-        free(ctc_logits);
         return out;
     }
 
@@ -813,7 +903,6 @@ static std::vector<CrispasrAlignedWord> align_words_impl(const std::string& alig
 
     rc = canary_ctc_align_words(actx, ctc_logits, T_ctc, V_ctc, word_ptrs.data(), (int)label_words.size(),
                                 aligned.data());
-    free(ctc_logits);
     // Do NOT free actx — it's cached (§176e).
 
     if (rc != 0) {

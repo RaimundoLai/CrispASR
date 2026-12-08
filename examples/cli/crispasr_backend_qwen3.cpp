@@ -42,10 +42,11 @@ std::string decode_token(const std::string& s) {
 
 class Qwen3Backend : public CrispasrBackend {
 public:
-    Qwen3Backend() = default;
+    explicit Qwen3Backend(bool context_enabled) : context_enabled_(context_enabled) {}
     ~Qwen3Backend() override { Qwen3Backend::shutdown(); }
 
     const char* name() const override { return "qwen3"; }
+    bool honours_context() const override { return context_enabled_; }
 
     uint32_t capabilities() const override {
         // CAP_LANGUAGE_DETECT intentionally NOT declared. The transcribe
@@ -185,8 +186,9 @@ public:
             else
                 assistant_prefill = "language " + crispasr_iso_to_english_lang(params.language) + "<asr_text>";
         }
-        // PLAN #98 Phase B: hotword prompt injection
-        std::string text = core_qwen3_prompt::build(N_enc, sys_instruction, "", assistant_prefill, params.hotwords);
+        std::string text = core_qwen3_prompt::build(
+            N_enc, core_qwen3_prompt::with_system_prefix(qwen3_asr_system_prefix(ctx_), sys_instruction), "",
+            assistant_prefill, params.hotwords, context_enabled_ ? params.context : "");
         if (raon_) {
             warn_raon_ignored_flags(params);
             text = raon_prompt(N_enc, params.ask);
@@ -416,6 +418,35 @@ public:
         if (!params.no_prints && n_runs > 1)
             fprintf(stderr, "crispasr[qwen3]: best-of-%d picked score=%.4f\n", n_runs, best_score);
 
+        // R2T2 can end immediately after the "language" token on real speech.
+        // Retry this incomplete header once at the transcript marker. Keep
+        // complete headers, including "language None", on the normal path.
+        if (stream_recipe_ == "r2t2" && !raon_ && (params.language.empty() || params.language == "auto") &&
+            params.ask.empty() && !params.translate && dec_cfg.temperature <= 0.0f && best_dec.tokens.size() == 2 &&
+            best_dec.tokens.back() == eos_id) {
+            const char* first_piece = qwen3_asr_token_text(ctx_, best_dec.tokens.front());
+            if (first_piece && std::strcmp(first_piece, "language") == 0) {
+                const int32_t tag = special_id("<asr_text>");
+                float* tag_embed = tag >= 0 ? qwen3_asr_embed_tokens(ctx_, &tag, 1) : nullptr;
+                int n_t = 0, vocab = 0;
+                // Overwrite the generated "language" KV entry. The prompt
+                // slots still hold the original context and encoded audio.
+                float* logits =
+                    tag_embed ? qwen3_asr_run_llm_kv(ctx_, tag_embed, 1, prompt_len, &n_t, &vocab) : nullptr;
+                free(tag_embed);
+                if (logits && n_t == 1 && vocab == dec_cfg.vocab_size) {
+                    if (!params.no_prints)
+                        fprintf(stderr, "crispasr[qwen3]: retrying incomplete R2T2 language header with <asr_text>\n");
+                    const int next = core_greedy_decode::argmax(logits, vocab);
+                    const float p = core_greedy_decode::softmax_of(logits, vocab, next, logits[next]);
+                    best_dec = core_greedy_decode::run_with_probs(ctx_, next, p, prompt_len + 1, qwen3_asr_embed_tokens,
+                                                                  qwen3_asr_run_llm_kv, dec_cfg);
+                    assistant_prefill = "<asr_text>";
+                }
+                free(logits);
+            }
+        }
+
         const std::vector<int32_t>& gen = best_dec.tokens;
         const std::vector<float>& probs = best_dec.probs;
 
@@ -569,7 +600,9 @@ public:
             else
                 assistant_prefill = "language " + crispasr_iso_to_english_lang(params.language) + "<asr_text>";
         }
-        std::string text = core_qwen3_prompt::build(N_enc, sys_instruction, "", assistant_prefill, params.hotwords);
+        std::string text = core_qwen3_prompt::build(
+            N_enc, core_qwen3_prompt::with_system_prefix(qwen3_asr_system_prefix(ctx_), sys_instruction), "",
+            assistant_prefill, params.hotwords, context_enabled_ ? params.context : "");
         if (raon_) {
             warn_raon_ignored_flags(params);
             text = raon_prompt(N_enc, params.ask);
@@ -755,6 +788,7 @@ private:
     qwen3_asr_context* ctx_ = nullptr;
     std::string stream_recipe_; // GGUF qwen3asr.streaming_recipe ("r2t2" or "")
     bool raon_ = false;         // #455 Raon-Speech-9B GGUF
+    bool context_enabled_;      // CLI context is supported only for Qwen3-ASR.
 };
 
 // Realtime session: Confucius4-R2T2's prefix-rollback streaming, driven by the
@@ -880,6 +914,6 @@ std::unique_ptr<CrispasrRealtimeSession> Qwen3Backend::create_realtime_session(c
 
 } // namespace
 
-std::unique_ptr<CrispasrBackend> crispasr_make_qwen3_backend() {
-    return std::unique_ptr<CrispasrBackend>(new Qwen3Backend());
+std::unique_ptr<CrispasrBackend> crispasr_make_qwen3_backend(bool context_enabled) {
+    return std::unique_ptr<CrispasrBackend>(new Qwen3Backend(context_enabled));
 }

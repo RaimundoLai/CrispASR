@@ -92,6 +92,9 @@ import numpy as np
 #   1. tools/reference_backends/<name>.py  with dump() + DEFAULT_STAGES
 #   2. one line here.
 REGISTERED_BACKENDS: Dict[str, str] = {
+    "reuse": "reference_backends.reuse",
+    "openvoice2": "reference_backends.openvoice2",
+    "dia": "reference_backends.dia_tts_reference",
     "index-echo": "reference_backends.index_echo",
     # Dolphin (DataoceanAI) E-Branchformer + Transformer decoder + CTC (#436).
     # model_dir holds <name>.pt + train.yaml + units.txt + global_cmvn;
@@ -118,6 +121,7 @@ REGISTERED_BACKENDS: Dict[str, str] = {
     "moss-tts":   "reference_backends.moss_tts",
     "qwen3":      "reference_backends.qwen3",
     "raon-speech": "reference_backends.raon_speech",  # #455 Raon-Speech-9B STT
+    "rumble2":    "reference_backends.rumble2",  # #602 Reson8/Rumble-2-Flash (HF qwen3_asr)
     "nemotron3-diar": "reference_backends.nemotron3_diar",  # #466 Nemotron-3-Diarization
     # X-ASR (#436): icefall streaming Zipformer2 transducer, driven chunk by chunk
     # like sherpa-onnx. Needs XASR_ICEFALL_DIR (icefall zipformer/ sources).
@@ -136,6 +140,7 @@ REGISTERED_BACKENDS: Dict[str, str] = {
     # autoregresses with a KV cache that doesn't have a clean "per-step
     # logits" entry point the way the speech-LLMs do.
     "cohere":     "reference_backends.cohere",
+    "cohere_v2":  "reference_backends.cohere_v2",  # Cohere Transcribe 2 / Nano (independent torch reference)
     # Tiron (#295): Whisper large-v3 + inline <|speakerN|> markers. Dumps mel +
     # encoder_output (structural parity) and the CONSTRAINED-GRAMMAR decoded
     # transcript (the acceptance target — see reference_backends/tiron.py). The
@@ -331,6 +336,9 @@ REGISTERED_BACKENDS: Dict[str, str] = {
     # Qwen3-1.7B LM. Ships modeling+processing code (no GitHub clone needed).
     # model_dir = OpenMOSS-Team/MOSS-Transcribe-preview-2B HF id or local dir.
     "moss-transcribe": "reference_backends.moss_transcribe",
+    # Jais-ASR (#614): Qwen3-Omni audio tower + projector + K2-Horizon LM, via
+    # the checkpoint's own trust_remote_code processor / generate().
+    "jais-asr": "reference_backends.jais_asr",
     # Hojo-ASR-Multi-V1: Qwen3-Omni audio tower + 2-block WeNet Conformer
     # adapter + Qwen3-4B LM. Drives the upstream `hojo-asr` PyPI package
     # (pip install hojo-asr) rather than re-implementing the forward pass.
@@ -395,6 +403,9 @@ REGISTERED_BACKENDS: Dict[str, str] = {
     # hop) is not recoverable from the weights alone. Audio arg = mixed music
     # WAV (any rate; resampled to the config's rate, stereo, internally).
     "mel-band-roformer": "reference_backends.mel_band_roformer",
+    # HiDolen V2.5 shared-decoder four-stem model; use its pinned original blueprint.
+    "mini-bs-roformer": "reference_backends.mini_bs_roformer",
+    "voice-isolator": "reference_backends.voice_isolator",
     # MioCodec v2 (§249): neural audio codec. model_dir = HF repo ID
     # ("Aratako/MioCodec-25Hz-44.1kHz-v2") or local snapshot dir.
     # Audio arg = mono WAV at 44100 Hz. Captures decode path intermediates
@@ -573,8 +584,9 @@ def main() -> None:
             print(f"  {name:10s}  -> tools/{mod_path.replace('.', '/')}.py")
         return
 
-    if not (args.backend and args.model_dir and args.audio and args.output):
-        p.error("--backend, --model-dir, --audio, --output are all required "
+    if not (args.backend and args.model_dir and args.output) or (args.backend != "dia" and not args.audio):
+        p.error("--backend, --model-dir and --output are required; "
+                "--audio is also required except for text-only dia "
                 "(unless --list-backends is set)")
 
     mod = _resolve_backend(args.backend)
@@ -590,9 +602,13 @@ def main() -> None:
                          f"has empty DEFAULT_STAGES and --stages is empty)")
 
     # Load audio
-    print(f"Loading audio: {args.audio}")
-    audio = load_audio_16k_mono(args.audio)
-    print(f"  samples: {len(audio)}  ({len(audio)/16000:.2f} s)")
+    if args.backend == "dia":
+        audio = np.empty(0, dtype=np.float32)
+        print("Text-only Dia input; audio is unused.")
+    else:
+        print(f"Loading audio: {args.audio}")
+        audio = load_audio_16k_mono(args.audio)
+        print(f"  samples: {len(audio)}  ({len(audio)/16000:.2f} s)")
 
     # Run backend dump
     print(f"Running {args.backend} reference forward pass ...")
@@ -632,9 +648,9 @@ def main() -> None:
         "aliasing_after_capture": alias_note,
         "backend":  args.backend,
         "model_dir": str(args.model_dir.resolve()),
-        "audio":    str(args.audio.resolve()),
+        "audio":    str(args.audio.resolve()) if args.audio else "",
         "n_samples": int(len(audio)),
-        "sample_rate": 16000,
+        "sample_rate": 0 if args.backend == "dia" else 16000,
         "generated_text": str(captures.pop("generated_text", "")) if "generated_text" in captures else "",
     }
     # Any other str-typed captures get routed into metadata too so the

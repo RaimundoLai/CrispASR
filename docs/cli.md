@@ -37,6 +37,9 @@ The 10 patterns that cover most usage:
 # Auto-download + transcribe
 crispasr -m auto --backend parakeet -f audio.wav
 
+# Japanese Haas-ja transcription (see haas-ja.md for model variants)
+crispasr --backend haas -m auto -f japanese.wav
+
 # VAD + SRT + sentence-split (best subtitle output)
 crispasr -m parakeet.gguf -f long.wav --vad -osrt --split-on-punct
 
@@ -135,7 +138,7 @@ crispasr --list-backends
 | Flag | Meaning |
 |---|---|
 | `--voice PATH` | GGUF voice pack or reference WAV. GGUF packs are used for VibeVoice/Qwen3-TTS/Orpheus style conditioning; WAV enables voice cloning (requires `--i-have-rights`) |
-| `--voice-dir PATH` | Server: directory of `<name>.gguf` or `<name>.wav` voice profiles. Enables `/v1/voices` listing and name-based voice selection in `/v1/audio/speech` |
+| `--voice-dir PATH` | Server: directory of `<name>.gguf` or `<name>.wav` (+ `<name>.txt` transcript) voice profiles. Enables `/v1/voices` listing and name-based voice selection in `/v1/audio/speech`. On the CLI too, a bare `--voice NAME` naming `<dir>/NAME.wav` is passed to cloning backends as that reference, with `NAME.txt` as `--ref-text` when unset (#584) |
 | `--ref-text "TEXT"` | Reference transcription for the ref audio (qwen3-tts, f5-tts). Auto-transcribed from `--voice <wav>` if omitted |
 | `--ref-asr BACKEND` | ASR backend to auto-transcribe the ref audio (default: `whisper`) |
 | `--instruct "TEXT"` | Natural-language voice/style description. For qwen3-tts: VoiceDesign mode (voice description) or CustomVoice mode (style control) |
@@ -215,8 +218,8 @@ document (issue #228).
 
 | Flag | Meaning |
 |---|---|
-| `--vad` | Enable Silero VAD. Auto-downloads `ggml-silero-v6.2.0.bin` (~885 KB) to `~/.cache/crispasr/` on first use |
-| `-vm FNAME`, `--vad-model FNAME` | Override the VAD model: a path, or one of `auto`, `silero`, `firered`, `marblenet`, `webrtc`, `whisper-vad` (default: auto) |
+| `--vad` | Enable Silero VAD. Auto-downloads Silero v6.3 `ggml-silero-v6.3.0.bin` (~885 KB) to `~/.cache/crispasr/` on first use. `-vm silero-v6.2` selects the previous default |
+| `-vm FNAME`, `--vad-model FNAME` | Override the VAD model: a path, or one of `auto`, `silero`, `silero-v6.3`, `silero-v6.2`, `firered`, `marblenet`, `webrtc`, `whisper-vad` (default: auto) |
 | `-vt F` | VAD threshold (default 0.5) |
 | `-vspd N` | VAD min speech duration (ms, default 250) |
 | `-vsd N` | VAD min silence duration (ms, default 100) |
@@ -234,6 +237,9 @@ document (issue #228).
 | `--lcs-min-length N` | Minimum LCS length to act on (default 1; raise to 3-4 on long-silence audio where blank tokens dominate boundaries) |
 | `--parakeet-decoder ctc\|tdt\|maes` | Select decode strategy: `ctc` (CTC head), `tdt` (TDT greedy/beam, default), `maes` (MAES beam search — requires `-bs N` with N>1) |
 | `-bs N`, `--beam-size N` | Phonon-2 (shared Parakeet runtime), Parakeet TDT/RNNT beam search width (default: unset = greedy). `2`–`4` recommended with hotwords or MAES. CTC decode is frame-synchronous and always greedy. `dolphin`: CTC prefix-beam + attention-rescoring width (default 10, upstream's) |
+| `-ac N`, `--audio-ctx N` | Whisper audio context size in 20 ms frames (default: `0` = full 1500 pad / 30s; e.g. `1024` for 33% streaming speedup) |
+| `--att-context L,R` | Parakeet/canary local-attention window as `"L,R"` encoder frames (~80 ms each) — true windowed attention (O(T·window) memory, NeMo `rel_pos_local_attn`); `"-1,-1"` = full attention |
+| `--hikari-stride N` | Hikari streaming strided encoder refresh interval (default: `16` strided, `0` = exact sliding baseline; alias `--hikari-refresh-stride`) |
 | `--sensitivity conservative\|balanced\|aggressive` | Named bundle of the four whisper fallback thresholds (`-et`, `-lpt`, `-nth`, temperature step). `balanced` is the shipped default and always a no-op. See below |
 
 #### `--sensitivity` — the four decode thresholds as one knob
@@ -473,10 +479,12 @@ multilingual / v3 / EN models behave very differently:
 | Variable | Default | Meaning |
 |---|---|---|
 | `CRISPASR_PARAKEET_STREAM_THRESHOLD` | non-JA 300, JA 12 | Single-pass cap (seconds). Audio ≤ this gets one full-attention pass; `0` disables single-pass entirely (always streamed). |
-| `CRISPASR_PARAKEET_VAD_SLICE_CAP` | non-JA 0, JA 12 | Max VAD slice duration (seconds); longer slices are re-split at energy minima before decoding. `0` = no cap. |
+| `CRISPASR_PARAKEET_VAD_SLICE_CAP` | non-JA 0, parakeet-ja 12, Haas-ja 30 | Max VAD slice duration (seconds); longer slices are re-split at energy minima before decoding. `0` = no cap. |
 | `CRISPASR_PARAKEET_ATT_CONTEXT` | unset | `"L,R"` switches the encoder to rel_pos_local_attn with that window (encoder frames, 1 = 80 ms) — NeMo's `change_attention_model` equivalent. `"-1,-1"` forces full attention. |
-| `CRISPASR_GAP_FILL` | 1 | Automatically re-transcribe any stretch of audio the transcript left empty and merge the recovered words back. `0` disables. |
+| `CRISPASR_GAP_FILL` | parakeet-ja and non-JA 1, Haas-ja 0 | Automatically re-transcribe any stretch of audio the transcript left empty and merge the recovered words back. `0` (or `false`/`off`/`no`) disables; `1` forces it on, also for Haas-ja, which does not drop speech the way parakeet-ja does and defaults off (#605). |
 | `CRISPASR_GAP_FILL_MIN_CS` | non-JA 300, JA 100 | Smallest empty stretch that triggers gap-fill, in centiseconds (300 = 3.0 s). Lower values catch shorter drops but may re-transcribe normal pauses, occasionally adding filler words. |
+| `CRISPASR_GAP_FILL_MIN_CONF` | 0.85 | JA gap-fill: keep a recovered stretch only if its mean token confidence reaches this value. Re-transcribed pauses, music and sound effects decode at low confidence; speech the first pass really dropped decodes at near 1.0. `0` keeps every recovery (pre-#605 behaviour). |
+| `CRISPASR_HAAS_LONGFORM` | 1 | Haas-ja: 30 s quiet-point chunks, one pass each, no forced VAD (the upstream `transcribe_longform` recipe, #605). `0` uses the parakeet-ja path (VAD, 12 s slices). |
 | `CRISPASR_PARAKEET_LONGFORM` | non-JA 1, JA 0 | `1` = silence-split single-pass above the cap; `0` = streamed fallback above the cap. |
 | `CRISPASR_PARAKEET_INTERNAL_CHUNKING` | non-JA on, JA off | `0` = revert to the dispatcher's chunk-30 + overlap-save + LCS-merge path (A/B). |
 | `CRISPASR_PARAKEET_STREAM_CHUNK` | 0 (auto: 8 JA / 30 non-JA) | Streamed-path encoder chunk size (seconds). |
@@ -542,10 +550,10 @@ into one output segment, so it is off by default.
 
 # Or point at an existing GGUF
 ./build/bin/crispasr --backend parakeet -m parakeet.gguf -f long_audio.wav \
-    --vad-model ~/models/ggml-silero-v6.2.0.bin -osrt
+    --vad-model ~/models/ggml-silero-v6.3.0.bin -osrt
 ```
 
-The cached model lives at `~/.cache/crispasr/ggml-silero-v6.2.0.bin`
+The cached model lives at `~/.cache/crispasr/ggml-silero-v6.3.0.bin`
 (~885 KB). If you don't pass `--vad`, whisper falls back to fixed
 30-second chunking (`-ck 30`). Backends with `CAP_UNBOUNDED_INPUT`
 (parakeet, canary, canary-qwen, nemotron, wav2vec2, firered-asr,
@@ -821,6 +829,8 @@ upstream tools like SubtitleEdit.
 
 ### Standalone alignment — `--align-only` (issue #217)
 
+For the separately distributed Ultra fine-tune, see the [Qwen3 Ultra aligner guide](qwen3-ultra-aligner.md) for conversion, tested scope and the optional-head limitation.
+
 Aligns pre-existing text against audio without running ASR first.
 Accepts plain text (via `--ref-text` or `--text-file file.txt`), an
 unaligned `.srt` file, or a CrispASR `--output-json` transcription
@@ -953,7 +963,7 @@ exact decoded output remain private.
 | `-tp F`, `--temperature F` | Sampling temperature. `0` = pure argmax (default, bit-identical). `> 0` enables multinomial sampling for whisper, voxtral, voxtral4b, qwen3, granite |
 | `--seed N` | RNG seed for sampling. `0` = non-deterministic. Used by temperature-sampling ASR backends and TTS backends that sample; CLI values override backend-specific env seeds |
 | `-bo N`, `--best-of N` | Number of best candidates to keep when temperature > 0 (whisper + some AR backends) |
-| `-bs N`, `--beam-size N` | Beam search width. Unset means greedy for ASR backends; whisper substitutes 5 when beam search is engaged. **m2m100 / wmt21 default to 5 when unset** (#439) — every checkpoint in that family declares `num_beams: 5` in its own `config.json`, and greedy decoding on them collapses into repetition; pass `--beam-size 1` for greedy. Supported on: whisper, parakeet, nemotron, canary, canary-qwen, cohere, granite, qwen3, voxtral, voxtral4b, glm-asr, kyutai-stt, moonshine, moonshine-streaming, firered-asr, omniasr, gemma4-e2b, funasr, sensevoice, granite-nle, moss-audio, moss-transcribe, moss-diarize, raon-speech, hojo-asr (beam 4 by default, the checkpoint's recipe, transformers-exact with a KV slot per beam; -bs 1 = greedy), higgs-stt, ark-asr, mimo-asr, m2m100, madlad/t5. Also lfm2-audio (stub). Not applicable to paraformer (NAR) |
+| `-bs N`, `--beam-size N` | Beam search width. Unset means greedy for ASR backends; whisper substitutes 5 when beam search is engaged. **m2m100 / wmt21 default to 5 when unset** (#439) — every checkpoint in that family declares `num_beams: 5` in its own `config.json`, and greedy decoding on them collapses into repetition; pass `--beam-size 1` for greedy. Supported on: whisper, parakeet, nemotron, canary, canary-qwen, cohere, granite, qwen3, voxtral, voxtral4b, glm-asr, kyutai-stt, moonshine, moonshine-streaming, firered-asr, omniasr, gemma4-e2b, funasr, sensevoice, granite-nle, moss-audio, moss-transcribe, moss-diarize, raon-speech, hojo-asr (beam 4 by default, the checkpoint's recipe, transformers-exact with a KV slot per beam; -bs 1 = greedy), jais-asr, higgs-stt, ark-asr, mimo-asr, m2m100, madlad/t5. Also lfm2-audio (stub). Not applicable to paraformer (NAR) |
 | `-tpi F`, `--temperature-inc F` | Whisper temperature-fallback increment |
 | `-nf`, `--no-fallback` | Disable temperature fallback (equivalent to `--temperature-inc 0`) |
 | `--frequency-penalty F` | Opt-in repeated generated-token penalty for autoregressive ASR backends (`0.0` disabled). Applied to generated output tokens before greedy/sampling selection. |
@@ -986,8 +996,21 @@ Per-word boost suffix: `"Berenz^5.0,NVIDIA^3.0,plain"`.
 |---|---|
 | **CTC-WS trie (Phase A)** — token-level logit boost during CTC/TDT decode | parakeet (CTC + TDT) |
 | **LLM prompt injection (Phase B)** — hotwords appended to the system/instruction prompt | qwen3-asr, voxtral |
-| **Free-form prompt injection** — separate `--context` flag, not `--hotwords` (see below) | vibevoice |
+| **Free-form prompt injection** — separate `--context` flag (see below) | qwen3, vibevoice |
 | Not applicable | voxtral4b (fixed streaming prompt), granite-nle (NAR, no text prompt), funasr (hardcoded prompt), whisper (use `--prompt` instead) |
+
+### Qwen3-ASR: `--context` (free-form system text)
+
+`--context "TEXT"` inserts the text verbatim into Qwen3-ASR's system message, matching upstream `qwen_asr`'s `context=` argument. Use it for prose such as recent dictations, names or topic context. Whitespace and punctuation are preserved; an empty string leaves the prompt byte-identical to omitting the flag. The forced-language assistant prefill (`language English<asr_text>` for `-l en`) stays intact.
+
+```bash
+crispasr --backend qwen3 -m auto -f dictation.wav -l en \
+    --context "Previous dictations: I met Zoë at Acme. We discussed the ggml integration."
+```
+
+If a system instruction is already present (`--ask`, translation or the legacy language-prompt flag), context follows it with a separating space. When `--hotwords` is also supplied, its existing "The following words may appear in the audio: …" hint follows the context.
+
+For Session/C API callers, set `CRISPASR_QWEN3_HOTWORDS_AS_CONTEXT=1` and pass the free-form text to `crispasr_session_set_hotwords()`. This reuses the existing hotwords setter, as VibeVoice does: the session text enters the system turn verbatim instead of being wrapped in the hotword sentence. Unset or `0` keeps the existing hotword behavior; clearing hotwords restores the original prompt. The flag applies only to Qwen3 sessions; CLI callers use `--context` directly. The realtime prefix-rollback path (`--stream-session`) and other Qwen-derived backends are unchanged.
 
 ### VibeVoice-ASR: `--context` (free-form prompt injection)
 
@@ -1066,7 +1089,7 @@ a transcript or arbitrary UTF-8 string).
 |---|---|
 | `-l auto`, `--detect-language` | Auto-detect the input language. Backends without native lang-detect (cohere, canary, granite, voxtral, voxtral4b) get it via the LID pre-step |
 | `--lid-backend NAME` | Audio-LID provider: `whisper` (default), `silero` (95 langs, 16 MB), `ecapa` (107 or 45 langs, 40-43 MB), `firered` (120 langs, 544 MB), `probe` (ask the ASR model itself — cohere; no second model, and it can only return a language that model supports), or `off` / `none` |
-| `--lid-model FNAME` | Override the audio-LID model path (default: auto-downloads `ggml-tiny.bin` ~75 MB on first use) |
+| `--lid-model FNAME` | Override the audio-LID model path (default `ggml-tiny.bin`, ~75 MB; downloaded with `--auto-download` or after a TTY prompt, otherwise LID is skipped — #570) |
 
 **Silero evidence gate (#409).** On hard inputs — heavily compressed audio
 (MP3/OGG artifacts), very short or band-limited speech — the 16 MB
@@ -1189,6 +1212,7 @@ Supporting flags:
 
 | Flag | Meaning |
 |---|---|
+| `--no-speaker-labels` | Keep diarization but leave `(speaker N)` out of the text of txt / srt / vtt / lrc and the console (#617). JSON output keeps the speaker; whisper's VTT `<v>` voice tags are kept |
 | `--diarize-embedder MODEL` | Speaker-embedding model (`auto` / `titanet` / `indextts` / `ecapa` / path). Empty = off |
 | `--diarize-cluster-threshold F` | Cosine merge threshold (default 0.5) — consulted only when passed explicitly (#326) |
 | `--diarize-max-speakers N` | Hard cap on the cluster count (default 8) |
@@ -1328,7 +1352,7 @@ otherwise they are pyannote-local track IDs.
 | `--frequency-penalty F` | Penalize repeated generated token IDs on supported autoregressive backends. Useful with `-n` as a retry knob after cap-triggered degeneration. |
 | `--ask "TEXT"` | Replace the transcription instruction with a free-form question about the audio (audio-QA). Honoured by ark-asr, glm-asr, granite, higgs-stt, mimo-asr, qwen3, raon-speech (replaces "Transcribe the audio into text"), voxtral |
 | `--prefix-text "TEXT"` | Seed the assistant turn with an already-decoded transcript so the model continues from it instead of re-decoding; the output is the continuation only (granite-speech, #205) |
-| `--context "TEXT"` | Free-form prompt/context injection — vibevoice-asr only; see [Hotwords](#hotwords--contextual-biasing) |
+| `--context "TEXT"` | Free-form prompt/context injection — qwen3 system message or vibevoice-asr instruction prompt; see [Hotwords](#hotwords--contextual-biasing) |
 
 ## Multi-language / translation
 
@@ -1852,6 +1876,7 @@ default quantized model for the selected backend into
 | piper | `cstr/piper-en_US-lessac-medium-GGUF` (F16) | ~30 MB | Lightweight, many voices via `--voice` |
 | tada-1b | `cstr/tada-tts-1b-GGUF` (Q4_K + F16 codec) | ~1.7 GB + ~250 MB | English-only; `--voice tada-ref.gguf` |
 | tada / tada-3b-ml | `cstr/tada-tts-3b-ml-GGUF` (F16 + F16 codec) | ~6.6 GB + ~250 MB | 9 languages; `-l fr` auto-downloads `tada-ref-fr.gguf` — see [tts.md §TADA](tts.md#tada--multilingual-and-voice-cloning) |
+| arktts | `cstr/Audio8-TTS-Realistic-0.6b-GGUF` (Q4_K) | ~1.2 GB | Audio8-TTS 44.1 kHz dual transformer; Q8_0 (~1.4 GB) supported |
 
 Downloads go through `curl` (preferred) with a `wget` fallback — **no
 Python, no libcurl link dependency**. Works identically on Linux,

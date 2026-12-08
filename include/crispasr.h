@@ -619,6 +619,15 @@ CRISPASR_API int crispasr_session_set_tts_seed(struct crispasr_session* s, uint6
 CRISPASR_API int crispasr_session_set_tts_steps(struct crispasr_session* s, int steps);
 CRISPASR_API int crispasr_session_set_tts_cfg_scale(struct crispasr_session* s, float scale);
 CRISPASR_API int crispasr_session_set_max_new_tokens(struct crispasr_session* s, int n);
+// Auto-chunking controls for long audio (issue #574).
+// enabled: 1 = enable, 0 = disable, < 0 = reset to default / env var.
+// chunk_seconds: > 0 sets chunk window in seconds; <= 0 resets to default (30 s).
+CRISPASR_API int crispasr_session_set_autochunk(struct crispasr_session* s, int enabled, int chunk_seconds);
+// Piece-proportional token budget for chunked audio (issue #574).
+// rate > 0: each piece gets max(minimum, round(rate * piece_duration_seconds)).
+// If an explicit flat cap was set via crispasr_session_set_max_new_tokens, it acts as an upper ceiling.
+// rate <= 0 disables dynamic token budgets.
+CRISPASR_API int crispasr_session_set_max_new_tokens_per_second(struct crispasr_session* s, float rate, int minimum);
 CRISPASR_API int crispasr_session_set_frequency_penalty(struct crispasr_session* s, float penalty);
 CRISPASR_API int crispasr_session_set_top_p(struct crispasr_session* s, float top_p);
 CRISPASR_API int crispasr_session_set_min_p(struct crispasr_session* s, float min_p);
@@ -783,6 +792,16 @@ CRISPASR_API int whisper_full_with_state(struct whisper_context* ctx, struct whi
 // Not thread safe if executed in parallel on the same context.
 // It seems this approach can offer some speedup in some cases.
 // However, the transcription accuracy can be worse at the beginning and end of each chunk.
+// For multiple processors, duration_ms bounds one interval before splitting;
+// each worker decodes its slice without reapplying the global duration. Zero
+// duration uses the remaining audio. With VAD, interval selection retains its
+// existing processed-audio units. Negative offset/duration is invalid.
+// Available token/DTW times receive the same chunk offset as segment times;
+// negative unavailable-time sentinels and token alternatives are preserved.
+// Worker errors are propagated after all started workers are joined. Failed
+// parallel decoding discards partial results; callbacks already delivered by
+// the first chunk cannot be retracted. Invalid inputs and null worker-state
+// allocations return -1.
 CRISPASR_API int whisper_full_parallel(struct whisper_context* ctx, struct whisper_full_params params,
                                        const float* samples, int n_samples, int n_processors);
 
@@ -827,7 +846,10 @@ CRISPASR_API whisper_token whisper_full_get_token_id_from_state(struct whisper_s
                                                                 int i_token);
 
 // Get token data for the specified token in the specified segment
-// This contains probabilities, timestamps, etc.
+// This contains probabilities, timestamps, etc. Times are in centiseconds.
+// With VAD, available t0/t1/t_dtw values are mapped to the original audio
+// timeline, like segment getters. Negative unavailable values are preserved.
+// Mapping applies only to the returned copy; repeated reads do not alter state.
 CRISPASR_API whisper_token_data whisper_full_get_token_data(struct whisper_context* ctx, int i_segment, int i_token);
 CRISPASR_API whisper_token_data whisper_full_get_token_data_from_state(struct whisper_state* state, int i_segment,
                                                                        int i_token);
@@ -1056,10 +1078,18 @@ CRISPASR_API int crispasr_audio_load_stereo(const char* path, float** out_left, 
 CRISPASR_API int crispasr_transcribe_parallel(struct whisper_context* ctx, struct whisper_full_params params,
                                               const float* samples, int n_samples, int n_processors);
 
+// Pointer form for bindings that cannot safely pass whisper_full_params by value.
+// Uses the same progress-tracking path; rejects null params/context and bad counts.
+CRISPASR_API int crispasr_transcribe_parallel_by_ref(struct whisper_context* ctx,
+                                                     const struct whisper_full_params* params, const float* samples,
+                                                     int n_samples, int n_processors);
+
 // ─── DTW timestamp helpers ──────────────────────────────────────────
 //
 // crispasr_ctx_params_set_dtw: configure DTW token-level timestamps
 // on a whisper_context_params before context init.
+// Enabling DTW disables incompatible flash attention. Disabling DTW leaves
+// the current flash-attention setting unchanged.
 // crispasr_token_dtw_t: retrieve the DTW timestamp for a given token.
 CRISPASR_API void crispasr_ctx_params_set_dtw(struct whisper_context_params* p, bool enable, int aheads_preset,
                                               int n_top);

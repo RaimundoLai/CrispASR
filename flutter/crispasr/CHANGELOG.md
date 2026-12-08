@@ -2,6 +2,109 @@
 
 ## Unreleased
 
+## 0.8.57
+
+* **Recognition:** Cohere Transcribe 2 and Transcribe 2 Nano, including native word timestamps.
+
+## 0.8.56
+
+* **Recognition:** Jais-ASR and offline GigaAM-v4 and GigaAM-Multilingual-v2.
+* **Runtime:** improved Whisper audio padding and VibeVoice-ASR transcript recovery.
+* **Packaging:** portable ARM64 Linux CPU variants and clearer CUDA plugin diagnostics.
+
+## 0.8.55
+
+* **New backends:** ZONOS3-Mini TTS, Rumble-2-Flash ASR, Inworld Voice Isolator, Fluid Speech Pro and Musci-ASR. **Fixes:** bt2-tts instruction bleed (#594), mini-bs-roformer on Metal by default (#568), NeMo-exact punctuation spacing for punctuated FastConformer CTC models, gcc 15 VAD segfault, voxcpm2 VAE upload (#461).
+
+## 0.8.54
+
+* **VibeVoice:** Reject ASR/TTS checkpoint task mismatches with a clear diagnostic; converters record the source model's task capability.
+
+## 0.8.53
+
+* **Packaging:** new `crispasr-linux-x86_64-hip7.tar.gz` for AMD GPUs on ROCm 7.x (hipBLAS `libhipblas.so.3`); the ROCm 6 HIP tarball cannot load its GPU module there (#586).
+
+## 0.8.52
+
+* **Alignment:** Qwen3-ForcedAligner-Ultra F16 GGUF in the model registry; experimental Ultra local-head alignment (#579).
+* **Speech synthesis:** Qwen3-TTS can keep only the codec on Vulkan with the talker on CPU (#585); `--voice-dir` bare names resolve into clone references (#584).
+* **Packaging:** the Linux HIP tarball falls back to CPU when ROCm/hipBLAS is missing (#586).
+
+## 0.8.51
+
+* **Bindings:** session auto-chunking and duration-proportional token budgets (#574).
+* **Speech synthesis:** optional Qwen3-TTS codec capture and VoxCPM2 long-sentence VAE improvements (#576, #164).
+* **Fixes:** environment flags now recognize false, off, and no as disabled (#572).
+
+## 0.8.50
+* **Separation:** native Mini-BS-RoFormer V2.5 (#562) and SCNet / SCNet-large
+  (#566) source separation through CLI, server and Session.
+* **Recognition:** MOSS-Transcribe-Diarize beam size and seeded sampling (#564);
+  moss-audio encodes only real audio (#569); Haas-ja-v1.0 (#561).
+* **LID:** no silent LID model downloads without consent (#570).
+* **Voice conversion:** MeanVC2 streaming zero-shot conversion.
+
+## 0.8.49
+
+* **Native speech:** integrate Audio8-TTS (ArkTTS 0.6B) dual-autoregressive TTS
+  and causal neural vocoder; chunked causal decoding bounds memory (<2.5 GB) for
+  arbitrary audio lengths, with FASTCONV k=1 bypass and dual-transformer KV caching.
+* **Recognition:** support free-form transcription context in Qwen3-ASR (#559);
+  standalone LID mode exits before model load, and dominant language detection
+  spans full recordings (#560).
+* **Streaming & Context:** adaptive strided audio context gating for Hikari and
+  Parakeet; Moonshine attention mask caching.
+* **Bindings:** synchronize audio context and strided refresh parameters across
+  Dart, Go, Rust, Python, JavaScript, and C ABI.
+
+## 0.8.48
+
+* **Native speech:** restore original Melo/OpenVoice conditioning, duration and
+  decoder behavior; preserve output rates and reject invalid speaker choices.
+* **Models:** managed Melo V2 downloads select the qualified F16 BERT companion
+  with immutable source pins and separate Apache-2.0 attribution.
+* **Recognition and CLI:** preserve standalone Parakeet word boundaries and
+  make standalone language detection exit before loading an ASR model.
+* Public Dart interfaces are unchanged. CPU/T4 speech acceptance is bounded to
+  the documented English profile; additional GPU families remain unverified.
+
+## 0.8.47
+
+* **Packaging:** Linux GPU Python wheels and native bundles (#557). Dart
+  interfaces and native inference are unchanged.
+
+## 0.8.46
+
+* **Models:** the managed Nemotron download now selects the original-qualified
+  F16 model with its OpenMDW-1.1 notices; the former plain Q4 default failed
+  fixed original-model controls. Public Dart interfaces are unchanged.
+
+## 0.8.45
+
+* **Native speech:** restore original CSM rotary scaling for both transformer
+  stacks and shared CLI/C ABI initialization.
+* **Models:** add the qualified Granite Speech5 F16/Q4_K profiles and model-matched
+  Qwen3-TTS designed voice packs with retained source/license provenance.
+* **Bindings:** decode incomplete UTF-8 safely in Dart results and preserve
+  native synthesis errors in the Rust wrapper. Public Dart interfaces are unchanged.
+
+## 0.8.44
+
+* **Native results and alignment:** preserve owned Session token metadata and
+  structured diarization results; bound long CTC encoder windows and expose
+  aligner cache release through Python/native APIs.
+* **Native runtime:** fix Dolphin decoding, Breeze instructions/reference audio
+  and server voice handling, Whisper callback/parallel timelines, and TTS
+  reference ownership and sample rates.
+* **Bindings:** harden speaker-result validation, native lifetimes and callback
+  ownership across the supported wrappers. Raw low-level handles still require
+  caller serialization.
+* **Distribution:** ship both public native headers consistently and verify
+  clean installed-wheel loading. Optional CANN NZ caching stays off by default;
+  experimental quantizations and unmerged OmniVoice/Conv1D changes are excluded.
+* **Model downloads:** retain explicit ordinary-NC opt-ins and require separate
+  acknowledgment for OmniVoice companion terms and OpenRAIL restrictions.
+
 ## 0.8.43
 
 * **Transcript correctness:** preserve UTF-8 continuation bytes during cleanup

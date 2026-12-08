@@ -723,6 +723,8 @@ macro(crispasr_prefer_cblas)
     endif()
 endmacro()
 
+include(${PROJECT_SOURCE_DIR}/cmake/CrispASRCPUBlas.cmake)
+
 # Cohere Transcribe library (Conformer encoder + transformer decoder)
 add_library(cohere STATIC
             cohere-arch.h
@@ -874,6 +876,7 @@ target_include_directories(lfm2_audio PUBLIC . ../include)
 target_compile_features   (lfm2_audio PUBLIC cxx_std_17)
 set_target_properties(lfm2_audio PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_link_libraries     (lfm2_audio PUBLIC ggml ggml-base Threads::Threads crispasr-core)
+target_link_libraries(lfm2_audio PRIVATE crispasr-cpu-blas)
 if(NOT MSVC)
     target_compile_options(lfm2_audio PRIVATE -O3)
 endif()
@@ -1232,6 +1235,22 @@ if(NOT MSVC)
 endif()
 
 # ---------------------------------------------------------------------------
+# Cohere Transcribe 2 / Nano (cohere_asr_v2) — FastConformer (RoPE, RMSNorm,
+# SwiGLU) + GQA decoder. Separate from `cohere` so v1 GGUFs are untouched.
+# ---------------------------------------------------------------------------
+add_library(cohere_v2 STATIC
+            cohere_v2.h
+            cohere_v2.cpp
+            )
+target_include_directories(cohere_v2 PUBLIC . ../include)
+target_compile_features   (cohere_v2 PUBLIC cxx_std_17)
+set_target_properties(cohere_v2 PROPERTIES POSITION_INDEPENDENT_CODE ON)
+target_link_libraries     (cohere_v2 PUBLIC ggml ggml-base Threads::Threads crispasr-core ctc-align)
+if(NOT MSVC)
+    target_compile_options(cohere_v2 PRIVATE -O3)
+endif()
+
+# ---------------------------------------------------------------------------
 # X-ASR — icefall streaming Zipformer2 transducer (#436)
 # ---------------------------------------------------------------------------
 add_library(xasr STATIC
@@ -1319,6 +1338,8 @@ endif()
 add_library(qwen3_asr STATIC
             qwen3_asr.h
             qwen3_asr.cpp
+            core/qwen3_ultra_sidecar.h
+            core/qwen3_ultra_sidecar.cpp
             )
 target_include_directories(qwen3_asr PUBLIC . ../include)
 target_compile_features   (qwen3_asr PUBLIC cxx_std_17)
@@ -1770,6 +1791,18 @@ if(NOT MSVC)
 endif()
 
 # ---------------------------------------------------------------------------
+# jais_asr — IFM/Jais-ASR (Qwen3-Omni audio encoder + K2-Horizon 3.7B LLM, #614)
+# ---------------------------------------------------------------------------
+add_library(jais_asr STATIC jais_asr.h jais_asr.cpp)
+set_target_properties(jais_asr PROPERTIES POSITION_INDEPENDENT_CODE ON)
+target_include_directories(jais_asr PUBLIC .)
+target_compile_features   (jais_asr PUBLIC cxx_std_17)
+target_link_libraries     (jais_asr PUBLIC crispasr-core ggml ggml-base crispasr_link_ggml_cpu)
+if(NOT MSVC)
+    target_compile_options(jais_asr PRIVATE -O3)
+endif()
+
+# ---------------------------------------------------------------------------
 # moss_transcribe_diarize — OpenMOSS-Team/MOSS-Transcribe-Diarize-0.9B (Whisper encoder + Qwen3-0.6B LLM)
 # ---------------------------------------------------------------------------
 add_library(moss_transcribe_diarize STATIC moss_transcribe_diarize.h moss_transcribe_diarize.cpp)
@@ -1786,7 +1819,7 @@ endif()
 # ---------------------------------------------------------------------------
 add_library(qwen3_tts STATIC qwen3_tts.h qwen3_tts.cpp)
 set_target_properties(qwen3_tts PROPERTIES POSITION_INDEPENDENT_CODE ON)
-target_include_directories(qwen3_tts PUBLIC .)
+target_include_directories(qwen3_tts PUBLIC . PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../third_party/c2pa-audio/src)
 target_compile_features   (qwen3_tts PUBLIC cxx_std_17)
 target_link_libraries     (qwen3_tts PUBLIC crispasr-core ggml ggml-base crispasr_link_ggml_cpu)
 if(NOT MSVC)
@@ -1820,8 +1853,61 @@ set_target_properties(miotts PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_include_directories(miotts PUBLIC .)
 target_compile_features   (miotts PUBLIC cxx_std_17)
 target_link_libraries     (miotts PUBLIC crispasr-core ggml ggml-base crispasr_link_ggml_cpu)
+target_link_libraries(miotts PRIVATE crispasr-cpu-blas)
 if(NOT MSVC)
     target_compile_options(miotts PRIVATE -O3)
+endif()
+
+# ---------------------------------------------------------------------------
+# zonos3_tts — Zyphra ZONOS3-Mini (GDN/attention hybrid + latent MoE, mossdual
+# iSTFT codec, 44.1 kHz). src/zonos3/ is vendored from Zyphra/ZONOS3-Mini
+# servers/ggml (MIT, src/zonos3/LICENSE.zyphra). Issue #603.
+# ---------------------------------------------------------------------------
+add_library(zonos3_tts STATIC zonos3_tts.h zonos3_tts.cpp
+    zonos3/zonos3.cpp zonos3/zonos3-graph.cpp zonos3/zonos3-prompt.cpp zonos3/zonos3-sampler.cpp
+    zonos3/zonos3-tokenizer.cpp zonos3/zonos3-text.cpp zonos3/zonos3-accent.cpp zonos3/zonos3-steer.cpp
+    zonos3/zonos3-generation.cpp zonos3/zac.cpp)
+set_target_properties(zonos3_tts PROPERTIES POSITION_INDEPENDENT_CODE ON)
+target_include_directories(zonos3_tts PUBLIC .)
+target_include_directories(zonos3_tts PRIVATE zonos3 zonos3/vendor)
+target_compile_features   (zonos3_tts PUBLIC cxx_std_17)
+target_link_libraries     (zonos3_tts PUBLIC ggml ggml-base crispasr_link_ggml_cpu)
+# zac.cpp calls Accelerate (cblas_sgemm, vvexpf) on Apple; link it here so every
+# consumer links, not only those that pull Accelerate in through another library
+# (test-zonos3-live failed to link without it).
+if(APPLE)
+    if(NOT ACCELERATE_LIB)
+        find_library(ACCELERATE_LIB Accelerate REQUIRED)
+    endif()
+    target_link_libraries(zonos3_tts PUBLIC ${ACCELERATE_LIB})
+endif()
+if(NOT MSVC)
+    target_compile_options(zonos3_tts PRIVATE -O3)
+endif()
+
+# ---------------------------------------------------------------------------
+# arktts — Edge0/Audio8-TTS-Realistic-0.6b (ArkttsModel + Snake vocoder)
+# ---------------------------------------------------------------------------
+add_library(arktts STATIC arktts.h arktts.cpp)
+set_target_properties(arktts PROPERTIES POSITION_INDEPENDENT_CODE ON)
+target_include_directories(arktts PUBLIC .)
+target_compile_features   (arktts PUBLIC cxx_std_17)
+target_link_libraries     (arktts PUBLIC crispasr-core ggml ggml-base crispasr_link_ggml_cpu)
+if(NOT MSVC)
+    target_compile_options(arktts PRIVATE -O3)
+endif()
+
+# ---------------------------------------------------------------------------
+# meanvc2 — ASLP@NPU MeanVC2 Streaming Zero-Shot Voice Conversion (Apache-2.0)
+# ---------------------------------------------------------------------------
+add_library(meanvc2 STATIC meanvc2.h meanvc2.cpp)
+set_target_properties(meanvc2 PROPERTIES POSITION_INDEPENDENT_CODE ON)
+target_include_directories(meanvc2 PUBLIC .)
+target_compile_features   (meanvc2 PUBLIC cxx_std_17)
+target_link_libraries     (meanvc2 PUBLIC crispasr-core ggml ggml-base crispasr_link_ggml_cpu)
+target_link_libraries(meanvc2 PRIVATE crispasr-cpu-blas)
+if(NOT MSVC)
+    target_compile_options(meanvc2 PRIVATE -O3)
 endif()
 
 # miocodec — Aratako/MioCodec-25Hz-44.1kHz-v2 (MIT, 133M params)
@@ -1831,6 +1917,7 @@ set_target_properties(miocodec PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_include_directories(miocodec PUBLIC .)
 target_compile_features   (miocodec PUBLIC cxx_std_17)
 target_link_libraries     (miocodec PUBLIC crispasr-core ggml ggml-base crispasr_link_ggml_cpu)
+target_link_libraries(miocodec PRIVATE crispasr-cpu-blas)
 
 # ---------------------------------------------------------------------------
 # omnivoice — k2-fsa/OmniVoice (Qwen3 + masked iterative multi-codebook TTS)
@@ -2354,7 +2441,7 @@ endif()
 # ---------------------------------------------------------------------------
 # dia-tts — Nari Labs Dia TTS (native ggml runtime)
 # ---------------------------------------------------------------------------
-add_library(dia-tts STATIC dia_tts.h dia_tts.cpp)
+add_library(dia-tts STATIC dia_tts.h dia_tts.cpp dia_dump_step.h)
 set_target_properties(dia-tts PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_include_directories(dia-tts PUBLIC .)
 target_compile_features   (dia-tts PUBLIC cxx_std_17)
@@ -2383,6 +2470,7 @@ set_target_properties(fireredtts3 PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_include_directories(fireredtts3 PUBLIC .)
 target_compile_features   (fireredtts3 PUBLIC cxx_std_17)
 target_link_libraries     (fireredtts3 PUBLIC crispasr-core ggml ggml-base crispasr_link_ggml_cpu chatterbox)
+target_link_libraries(fireredtts3 PRIVATE crispasr-cpu-blas)
 if(NOT MSVC)
     target_compile_options(fireredtts3 PRIVATE -O3)
 endif()
@@ -2529,6 +2617,10 @@ if(APPLE)
     endif()
     target_link_libraries(firered-vad PUBLIC ${ACCELERATE_LIB})
     target_compile_definitions(firered-vad PRIVATE HAVE_ACCELERATE ACCELERATE_NEW_LAPACK)
+else()
+    # cpu_linear() takes the cblas_sgemm path under HAVE_BLAS; without it the
+    # DFSMN layers run a scalar loop, ~8x slower on long audio.
+    target_link_libraries(firered-vad PRIVATE crispasr-cpu-blas)
 endif()
 
 # marblenet-vad — NVIDIA MarbleNet VAD (1D separable CNN, 91.5K params)
@@ -2877,6 +2969,71 @@ if(NOT MSVC)
 endif()
 
 # ---------------------------------------------------------------------------
+# scnet — SCNet / SCNet-large source separation
+# Neural operations execute as portable ggml graphs, including quantized GEMMs.
+add_library(scnet STATIC scnet.h scnet.cpp)
+set_target_properties(scnet PROPERTIES POSITION_INDEPENDENT_CODE ON)
+target_include_directories(scnet PUBLIC .)
+target_compile_features(scnet PUBLIC cxx_std_17)
+target_link_libraries(scnet PUBLIC crispasr-core ggml ggml-base crispasr_link_ggml_cpu)
+# Header/symbol-checked CBLAS (Accelerate/OpenBLAS/MKL) with portable fallback.
+target_link_libraries(scnet PRIVATE crispasr-cpu-blas)
+if (NOT MSVC)
+    target_compile_options(scnet PRIVATE -O3)
+endif()
+
+if (CRISPASR_BUILD_SCNET_PROBE)
+    add_executable(scnet-probe ${PROJECT_SOURCE_DIR}/tools/scnet_probe.cpp)
+    target_link_libraries(scnet-probe PRIVATE scnet)
+    if (NOT GGML_BACKEND_DL)
+        add_executable(scnet-tensor-test ${PROJECT_SOURCE_DIR}/tests/test-scnet-tensor.cpp)
+        target_link_libraries(scnet-tensor-test PRIVATE scnet)
+        add_executable(scnet-allocator-test ${PROJECT_SOURCE_DIR}/tests/test-scnet-allocator.cpp)
+        target_compile_features(scnet-allocator-test PRIVATE cxx_std_17)
+        target_link_libraries(scnet-allocator-test PRIVATE ggml ggml-base crispasr_link_ggml_cpu)
+        if (TARGET ggml-blas AND GGML_BLAS_VENDOR STREQUAL "OpenBLAS" AND
+            CRISPASR_CPU_BLAS_AVAILABLE AND CRISPASR_CPU_OPENBLAS)
+            add_executable(scnet-blas-thread-test ${PROJECT_SOURCE_DIR}/tests/test-scnet-blas-threads.cpp)
+            target_compile_features(scnet-blas-thread-test PRIVATE cxx_std_17)
+            target_link_libraries(scnet-blas-thread-test PRIVATE ggml ggml-base ggml-blas crispasr-cpu-blas)
+        endif()
+    endif()
+    add_library(scnet-validation SHARED ${PROJECT_SOURCE_DIR}/tools/scnet_exports.cpp)
+    target_link_libraries(scnet-validation PRIVATE scnet)
+    set_target_properties(scnet-validation PROPERTIES WINDOWS_EXPORT_ALL_SYMBOLS ON)
+endif()
+
+# mini-bs-roformer — HiDolen Mini-BS-RoFormer V2.5 source separation
+# Neural operations execute as portable ggml graphs, including quantized GEMMs.
+add_library(mini-bs-roformer STATIC mini_bs_roformer.h mini_bs_roformer.cpp)
+set_target_properties(mini-bs-roformer PROPERTIES POSITION_INDEPENDENT_CODE ON)
+target_include_directories(mini-bs-roformer PUBLIC .)
+target_compile_features(mini-bs-roformer PUBLIC cxx_std_17)
+target_link_libraries(mini-bs-roformer PUBLIC crispasr-core ggml ggml-base crispasr_link_ggml_cpu)
+if (NOT MSVC)
+    target_compile_options(mini-bs-roformer PRIVATE -O3)
+endif()
+
+option(CRISPASR_BUILD_MINI_BSR_PROBE "Build isolated Mini BS RoFormer parity/benchmark tools" OFF)
+if (CRISPASR_BUILD_MINI_BSR_PROBE)
+    add_executable(mini-bs-roformer-probe ${PROJECT_SOURCE_DIR}/tools/mini_bs_roformer_probe.cpp)
+    target_link_libraries(mini-bs-roformer-probe PRIVATE mini-bs-roformer)
+    add_library(mini-bs-roformer-validation SHARED ${PROJECT_SOURCE_DIR}/tools/mini_bs_roformer_exports.cpp)
+    target_link_libraries(mini-bs-roformer-validation PRIVATE mini-bs-roformer)
+    set_target_properties(mini-bs-roformer-validation PROPERTIES WINDOWS_EXPORT_ALL_SYMBOLS ON)
+endif()
+
+# voice-isolator — Inworld Voice Isolator v1 (48 kHz voice isolation, #602)
+# Band-split dual-path attention + Mamba (ggml ssm_conv/ssm_scan) graphs.
+add_library(voice-isolator STATIC voice_isolator.h voice_isolator.cpp)
+set_target_properties(voice-isolator PROPERTIES POSITION_INDEPENDENT_CODE ON)
+target_include_directories(voice-isolator PUBLIC .)
+target_compile_features(voice-isolator PUBLIC cxx_std_17)
+target_link_libraries(voice-isolator PUBLIC crispasr-core ggml ggml-base crispasr_link_ggml_cpu)
+if (NOT MSVC)
+    target_compile_options(voice-isolator PRIVATE -O3)
+endif()
+
 # mel-band-roformer — Mel-Band RoFormer source separation (§248)
 # ---------------------------------------------------------------------------
 add_library(mel-band-roformer STATIC mel_band_roformer.h mel_band_roformer.cpp)
@@ -2968,6 +3125,9 @@ endif()
 if (TARGET dolphin)
     target_link_libraries(crispasr-lib PUBLIC dolphin)
 endif()
+if (TARGET cohere_v2)
+    target_link_libraries(crispasr-lib PUBLIC cohere_v2)
+endif()
 if (TARGET wespeaker)
     target_link_libraries(crispasr-lib PUBLIC wespeaker)
 endif()
@@ -3033,6 +3193,15 @@ endif()
 # failed to link with undefined _miotts_* symbols.
 if (TARGET miotts)
     target_link_libraries(crispasr-lib PUBLIC miotts)
+endif()
+if (TARGET zonos3_tts)
+    target_link_libraries(crispasr-lib PUBLIC zonos3_tts)
+endif()
+if (TARGET arktts)
+    target_link_libraries(crispasr-lib PUBLIC arktts)
+endif()
+if (TARGET meanvc2)
+    target_link_libraries(crispasr-lib PUBLIC meanvc2)
 endif()
 if (TARGET mini-omni2)
     target_link_libraries(crispasr-lib PUBLIC mini-omni2)
@@ -3128,6 +3297,9 @@ if (TARGET hojo_asr)
 endif()
 if (TARGET moss_transcribe)
     target_link_libraries(crispasr-lib PUBLIC moss_transcribe)
+endif()
+if (TARGET jais_asr)
+    target_link_libraries(crispasr-lib PUBLIC jais_asr)
 endif()
 if (TARGET moss_transcribe_diarize)
     target_link_libraries(crispasr-lib PUBLIC moss_transcribe_diarize)
@@ -3348,6 +3520,15 @@ endif()
 if (TARGET mel-band-roformer)
     target_link_libraries(crispasr-lib PUBLIC mel-band-roformer)
 endif()
+if (TARGET mini-bs-roformer)
+    target_link_libraries(crispasr-lib PUBLIC mini-bs-roformer)
+endif()
+if (TARGET voice-isolator)
+    target_link_libraries(crispasr-lib PUBLIC voice-isolator)
+endif()
+if (TARGET scnet)
+    target_link_libraries(crispasr-lib PUBLIC scnet)
+endif()
 if (TARGET htdemucs)
     target_link_libraries(crispasr-lib PUBLIC htdemucs)
 endif()
@@ -3368,6 +3549,9 @@ if (TARGET beatrice-pitch)
 endif()
 if (TARGET rvc-svc)
     target_link_libraries(crispasr-lib PUBLIC rvc-svc)
+endif()
+if (TARGET meanvc2)
+    target_link_libraries(crispasr-lib PUBLIC meanvc2)
 endif()
 if (TARGET beat-this)
     target_link_libraries(crispasr-lib PUBLIC beat-this)

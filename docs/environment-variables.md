@@ -141,6 +141,13 @@ surviving artifact. Applied on both the CLI and the session C-ABI.
 | `CRISPASR_SEG_MERGE_GAP_CS` | Never merge across a gap wider than this many centiseconds (default 200). Two identical lines a minute apart are two real utterances. |
 | `CRISPASR_SEG_MERGE_MIN_RUN` | Minimum consecutive similar segments before merging (default 3), so an ordinary repeated "yes." pair survives. |
 
+### Sentence splitting (TTS chunking, subtitles)
+
+| Variable | Purpose |
+|----------|---------|
+| `CRISPASR_SENTENCE_ABBREV` | Default ON. TTS long-form chunking and `--split-on-punct` subtitles use live translation's sentence-end rule for `.`, so ordinals, initials and known abbreviations (`am 3. Oktober`, `z. B.`, `Dr.`, `Mr.`) stay inside the sentence. On 1,776 UD German GSD sentences this cut false splits from 72 to 8. `0` restores the bare `. ` rule. |
+| `CRISPASR_TTS_CLAUSE_SPLIT` | Default ON. A sentence longer than the TTS chunk cap (600 bytes) is broken at the strongest clause boundary (`;` `:` `?` `!`, a dash or a CJK fullwidth mark, then a comma, then a space; a clause mark followed by *and/but/or/...* ranks as a comma), keeping every piece at least a quarter of the cap, instead of at the last space before the cap. Each piece is one generation, and bt2-tts dropped the first word after a mid-phrase cut (#609). `0` restores the old split. |
+
 ### Alignment and VAD sanity checks
 
 | Variable | Purpose |
@@ -148,6 +155,8 @@ surviving artifact. Applied on both the CLI and the session C-ABI.
 | `CRISPASR_ALIGN_SENTINEL` | `0` disables the forced-alignment collapse check. On by default, **detect + warn only**. Catches `ctc_forced_align()` returning words at `t0 == t1 == 0` — its two silent-zero paths (characters absent from the CTC vocab, or a word the Viterbi path never visited) produce garbage timestamps inside a *successful* return. |
 | `CRISPASR_ALIGN_SENTINEL_REDISTRIBUTE` | `1` opts into repair: respace the words across the clip in proportion to character count. Off by default — a wrong auto-repair would be just as invisible as the collapse. |
 | `CRISPASR_VAD_FAILOVER` | `0` disables the VAD sanity check. On by default: if a clip over 120 s comes back with under 1% speech coverage (or a couple of segments covering under 10% of a very long clip), the VAD is wrong and the run falls back to fixed full-clip chunks rather than losing the transcript. |
+| `CRISPASR_VAD_LEGACY_MAX_SPLIT` | `1` restores the old `--vad-max-speech-duration-s` cut: speech that continues after a forced cut with no silence to cut at is dropped until its probability climbs back over the threshold. Default follows silero-vad v6.3 (#813) and keeps it in the next segment. |
+| `CRISPASR_SILERO_SOURCE_CONTEXT` | `1` runs the `--vad` Silero model with the previous 64 samples as context, as silero-vad's Python does, instead of the whisper.cpp reflect padding. Experimental: off by default until measured. hikari and index-echo always use it. |
 | `CRISPASR_NGRAM_LOOPFIX_OFF` | `1` disables the repeated-n-gram collapse entirely, exposing the RAW decoded text. Diagnostic: for telling whether a loop originates in the decode itself or is merely being masked. |
 | `CRISPASR_ORDER_WARN` | `0` disables the one-shot "segment timestamps go backwards" warning. On by default; detect + warn only. Cues that merely *overlap* are deliberately not flagged (gap-fill jitter). |
 | `CRISPASR_ALIGN_NO_ROMANIZE` | `1` passes non-Latin reference text through raw instead of auto-romanizing it for a CTC aligner with a Latin vocabulary (#252). Since #419 the romanization is only the aligner's internal label — aligned words hand back the original script, so srt/vtt/`-sp`/`-sow` output no longer flips Cyrillic/CJK transcripts to transliteration. |
@@ -167,7 +176,8 @@ surviving artifact. Applied on both the CLI and the session C-ABI.
 | `CRISPASR_STREAM_TIMING` | `1` prints one stderr line per streaming step: audio taken in, total step cost, VAD cost, recogniser cost and seconds decoded. A step that costs more than the audio it took in is a stream falling behind. |
 | `CRISPASR_TRANSLATE_SYNC` | Live translation: run the translator on the streaming thread instead of its own. Deterministic event order for tests and debugging; the recogniser then waits for every translation. |
 | `CRISPASR_TRANSLATE_CPU` | Live translation: keep the translator off the GPU the recogniser is using (an A/B switch for GPU contention). |
-| `CRISPASR_GAP_FILL` / `_GAP_FILL_MIN_CS` | Re-transcribe spans a first pass left empty (long audio); on by default for parakeet, threshold non-JA 300 cs / JA 100 cs. |
+| `CRISPASR_GAP_FILL` / `_GAP_FILL_MIN_CS` / `_GAP_FILL_MIN_CONF` | Re-transcribe spans a first pass left empty (long audio); on by default for parakeet except Haas-ja (`1` forces it), threshold non-JA 300 cs / JA 100 cs. JA recoveries are kept only above mean token confidence 0.85 (`_MIN_CONF`, `0` keeps all) (#605). |
+| `CRISPASR_HAAS_LONGFORM` | Haas-ja long audio: `1` (default) = upstream recipe, 30 s chunks cut at quiet points, no forced VAD; `0` = parakeet-ja path (VAD, 12 s slices) (#605). |
 
 ### G2P / phonemizer
 
@@ -372,6 +382,18 @@ suffixes.
 ### BERT encoder
 
 - `CRISPASR_BERT_ENCODER_BENCH`
+
+### Breeze TTS 2 (bt2-tts)
+
+- `CRISPASR_BT2_LENGTH_GUARD` — default on. A sampled attempt that runs past
+  40 + 10 frames per text token without ending is resampled (up to 3 tries,
+  then the full cap), because the model sometimes misses EOS (#609). `0` turns
+  it off.
+- `CRISPASR_BREEZE_EOS_TRACE=<path>` — append the per-frame end-of-speech
+  probability and rank to `<path>` (diagnostic).
+- `CRISPASR_BREEZE_BENCH` — per-stage timings on stderr.
+- `CRISPASR_BREEZE_QUANT_TEXT_EMBD` — `crispasr-quantize` only: also quantize
+  the 302 M-parameter text embedding (kept at source precision by default).
 
 ### BTC chord recognition
 
@@ -674,6 +696,7 @@ suffixes.
 - `CRISPASR_FIRERED_BENCH`
 - `CRISPASR_FIRERED_ENC_CPU`
 - `CRISPASR_FIRERED_GGML_ATTN`
+- `CRISPASR_FIRERED_GPU_DECODER` — `1` runs the greedy AED decoder on the selected GPU when beam size is 1.
 - `CRISPASR_FIRERED_LID_BENCH`
 - `CRISPASR_FIRERED_MATVEC_CACHE`
 - `CRISPASR_FIRERED_NO_REPEAT_BREAK`
@@ -869,6 +892,9 @@ All three optimisation gates are output-equivalent: the per-stage diff reports
 - `HIKARI_VAD_MODEL` — Silero file for the policy's speech probability (default: `ggml-silero-v6.2.0.bin` next to the model, else the managed download; CLI also `--vad-model`).
 - `HIKARI_VAD` — `0` turns Silero off (the model then rarely emits; for A/B only).
 - `HIKARI_WP_BASE`, `HIKARI_WP_BOOST`, `HIKARI_WP_DECAY`, `HIKARI_REP`, `HIKARI_CTX`, `HIKARI_TAIL_MS` — the upstream client's policy knobs (defaults 0, 0.6, 0.3, 40, 337 tokens, 2000 ms).
+- `HIKARI_STRIDE` / `CRISPASR_HIKARI_REFRESH_STRIDE` — strided window refresh interval $K$ for streaming (default: 16 strided, `0` = exact sliding baseline).
+- `HIKARI_STRIDE_MARGIN` — trailing lookahead margin frames to re-encode (default: 4).
+- `HIKARI_STALE_TOL` — mel divergence threshold triggering encoder invalidation (default: 0.05).
 - `HIKARI_VERBOSE`, `HIKARI_BENCH` — per-step trace, per-stage timings.
 - `HIKARI_GPU` — `0` keeps hikari on the CPU (default: the GPU when there is one).
 
@@ -947,6 +973,7 @@ All three optimisation gates are output-equivalent: the per-stage diff reports
 - `CRISPASR_MOONSHINE_ALL_GPU`
 - `CRISPASR_MOONSHINE_BENCH`
 - `CRISPASR_MOONSHINE_ENC_ATTN`
+- `CRISPASR_MOONSHINE_MASK_CACHE` — `1` (default) enables reusable banded attention mask caching and fast interval fill, yielding 2x faster streaming; `0` reverts to per-step un-cached mask loop.
 - `CRISPASR_MOONSHINE_NO_REPEAT_BREAK`
 - `CRISPASR_MOONSHINE_STREAMING_BENCH`
 - `CRISPASR_MOONSHINE_STREAMING_GPU`
@@ -1082,7 +1109,8 @@ All three optimisation gates are output-equivalent: the per-stage diff reports
 - `CRISPASR_GIGAAM_DEBUG` — encoder output min/max/mean
 - `CRISPASR_GIGAAM_FLASH` — `ggml_flash_attn_ext` in the encoder (opt-in; the
   manual QK^T path is what the per-stage diff was validated on)
-- `CRISPASR_GIGAAM_FORCE_SCALAR` — scalar LSTM/joint loops instead of cblas
+- `CRISPASR_GIGAAM_FORCE_SCALAR` — scalar LSTM/joint/CTC kernels instead of the
+  SIMD ones (`core/packed_linear.h`, bit-identical) or cblas on Accelerate
 - `CRISPASR_GIGAAM_QUANT_ALL` — let `crispasr-quantize` quantize the heads and
   the pre-encode convs too (default keeps them at source precision)
 
@@ -1321,6 +1349,7 @@ All three optimisation gates are output-equivalent: the per-stage diff reports
 ### Qwen3-ASR
 
 - `CRISPASR_QWEN3ASR_QUANT_AUDIO`
+- `CRISPASR_QWEN3_HOTWORDS_AS_CONTEXT` — opt in with `1` (any nonzero integer) to treat Qwen3 Session/C API hotwords as free-form system context, matching upstream `qwen_asr`'s `context=` argument. Pass the text with `crispasr_session_set_hotwords()`; its bytes are preserved without the "The following words may appear in the audio: …" wrapper. Existing language prefills and explicit questions remain independent. Unset or `0` preserves the default prompt byte-for-byte, as do empty hotwords in either mode. Read on each transcription. Applies only to Qwen3 sessions; the CLI uses `--context` directly. Realtime prefix-rollback streaming and other Qwen-derived backends are unchanged.
 
 ### Qwen3-ASR / Qwen3-TTS
 
@@ -1328,6 +1357,7 @@ All three optimisation gates are output-equivalent: the per-stage diff reports
 - `CRISPASR_QWEN3_ASR_EMBED_FAST`
 - `CRISPASR_QWEN3_ASR_FUSED_QKV`
 - `CRISPASR_QWEN3_SYSPROMPT_LANG`
+- `CRISPASR_QWEN3_SYSTEM_PREFIX`
 - `CRISPASR_QWEN3_TTS_BENCH`
 - `CRISPASR_QWEN3_TTS_CODEC_ALLOW_FULL`
 - `CRISPASR_QWEN3_TTS_CODEC_CHUNK`
@@ -1363,6 +1393,10 @@ All three optimisation gates are output-equivalent: the per-stage diff reports
 - `CRISPASR_QWEN3_TTS_TALKER_SCHED`
 - `CRISPASR_QWEN3_TTS_VULKAN_CPU=1` — run the talker on CPU when the GPU backend is
   Vulkan (the pre-#337-fix default). The talker runs natively on Vulkan otherwise.
+  Add `CRISPASR_QWEN3_TTS_CODEC_GPU=1` (or `CRISPASR_QWEN3_TTS_CODEC_VULKAN=1`) to
+  keep only the codec (decoder and reference encoder) on Vulkan. That split suits a
+  shared iGPU, where the autoregressive talker competes with the compositor but the
+  codec still runs several times faster on the GPU (#585). `CODEC_CPU=1` wins.
 - `CRISPASR_QWEN3_TTS_VULKAN_NATIVE` — legacy: native is now the default; `=0` still
   requests the CPU pin.
 - `CRISPASR_QWEN3_TTS_DUMP_LOGITS=<dir>` — write the raw per-frame talker
@@ -1711,6 +1745,7 @@ end-to-end cosine cannot do.
 
 ### Whisper (Tiron speaker attribution)
 
+- `CRISPASR_WHISPER_STREAM_AUDIO_CTX` — bounds Whisper encoder audio context during streaming (in 20 ms frames, e.g. `1024` for 33% speedup, `1` for adaptive window bounds; default: `0` = full 1500 padding / 30s).
 - `CRISPASR_WHISPER_TIRON` — `0` forces the stock whisper decode for A/B. The
   Tiron constrained-decoding grammar is auto-on whenever the model's vocab has
   speaker tokens; plain greedy loses ~5 cpWER.

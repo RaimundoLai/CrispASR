@@ -48,9 +48,18 @@ parakeet|parakeet-tdt-0.6b-v3-q4_k.gguf
 parakeet-v2|parakeet-tdt-0.6b-v2-q4_k.gguf
 parakeet-tdt-1.1b|parakeet-tdt-1.1b-q4_k.gguf
 orukeet|orukeet-q4_k.gguf
+fluid-speech-pro|fluid-speech-pro-q8_0.gguf
+fluid-speech-pro-clean|fluid-speech-pro-clean-q8_0.gguf
 confucius4-r2t2|confucius4-r2t2-q4_k.gguf
+rumble-2-flash|rumble-2-flash-q4_k.gguf|qwen3
+musci-asr|musci-asr-qwen-1019-q4_k.gguf|qwen3
 dolphin|dolphin-cn-dialect-small-streaming-q4_k.gguf|dolphin
 xasr|x-asr-zh-en-q8_0.gguf|xasr
+auto|granite-speech-5.0-2b-q4_k.gguf|granite
+auto:f16|granite-speech-5.0-2b-f16.gguf|granite
+auto:q4_k|granite-speech-5.0-2b-q4_k.gguf|granite
+granite-speech-5.0-2b-q4_k.gguf|granite-speech-5.0-2b-q4_k.gguf|granite
+granite-speech-5.0-2b-f16.gguf|granite-speech-5.0-2b-f16.gguf|granite
 "
 while IFS='|' read -r arg expected backend; do
     [ -z "$arg" ] && continue
@@ -62,6 +71,18 @@ while IFS='|' read -r arg expected backend; do
         echo "  ✗ -m $arg → '$got' (expected '$expected')"; FAIL=$((FAIL+1))
     fi
 done <<< "$CASES"
+
+for model in granite-speech-5.0-2b-q8_0.gguf auto:q8_0 granite-speech-5.0-2b-q6_k.gguf auto:q6_k; do
+    output=$("$CRISPASR" -m "$model" --backend granite --auto-download --dry-run-resolve 2>&1)
+    status=$?
+    if [ "$status" -ne 0 ] && [[ "$output" == *"status:    unresolved"* ]] && \
+            [[ "$output" != *"registry:"* ]]; then
+        echo "  ✓ rejected Granite5 profile stays unresolved: $model"; PASS=$((PASS+1))
+    else
+        echo "  ✗ rejected Granite5 profile substituted or did not report unresolved: $model"
+        FAIL=$((FAIL+1))
+    fi
+done
 
 echo
 echo "RESULT: $PASS passed, $FAIL failed"

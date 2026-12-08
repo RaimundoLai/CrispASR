@@ -13,9 +13,10 @@
 #include "crispasr_stream_punc.h"      // streaming punctuation mode helpers (#112)
 #include "crispasr_cache.h"            // crispasr_cache::ensure_cached_file (for --hf-repo, #128)
 #include "core/asr_sensitivity.h"      // --sensitivity presets (PLAN.md §W7)
-#include "core/ggml_cpu_backend.h"     // CPU-backend probe — fail fast when no module loads (#405)
-#include "core/gpu_backend_pref.h"     // crispasr_set_gpu_backend_pref (#214)
-#include "core/win_compat.h"           // setenv/unsetenv shims for MSVC
+#include "core/parakeet_gguf.h"
+#include "core/ggml_cpu_backend.h" // CPU-backend probe — fail fast when no module loads (#405)
+#include "core/gpu_backend_pref.h" // crispasr_set_gpu_backend_pref (#214)
+#include "core/win_compat.h"       // setenv/unsetenv shims for MSVC
 #include "crispasr_model_mgr_cli.h"
 #include "crispasr_model_registry.h"
 #include "crispasr_output.h"   // crispasr_make_disp_segments — split-on-punct (#29)
@@ -269,6 +270,8 @@ static bool whisper_params_parse_arg_general(int argc, char** argv, int& i, whis
         params.translate = true;
     } else if (arg == "-di" || arg == "--diarize") {
         params.diarize = true;
+    } else if (arg == "--no-speaker-labels") {
+        params.no_speaker_labels = true;
     } else if (arg == "-tdrz" || arg == "--tinydiarize") {
         params.tinydiarize = true;
     } else if (arg == "-sow" || arg == "--split-on-word") {
@@ -362,6 +365,8 @@ static bool whisper_params_parse_arg_backend_vad(int argc, char** argv, int& i, 
         params.language = whisper_param_turn_lowercase(ARGV_NEXT);
     } else if (arg == "-dl" || arg == "--detect-language") {
         params.detect_language = true;
+    } else if (arg == "--lid-full-recording") {
+        params.lid_full_recording = true;
     } else if (arg == "--prompt") {
         params.prompt = ARGV_NEXT;
     } else if (arg == "--ask") {
@@ -409,6 +414,8 @@ static bool whisper_params_parse_arg_backend_vad(int argc, char** argv, int& i, 
         params.target_lang = whisper_param_turn_lowercase(ARGV_NEXT);
     } else if (arg == "--no-punctuation") {
         params.punctuation = false;
+    } else if (arg == "--transcript-mode") {
+        params.transcript_mode = ARGV_NEXT;
     } else if (arg == "--punc-model") {
         params.punc_model = ARGV_NEXT;
     } else if (arg == "--truecase-model") {
@@ -493,6 +500,8 @@ static bool whisper_params_parse_arg_backend_vad(int argc, char** argv, int& i, 
         } else {
             fprintf(stderr, "crispasr: --att-context expects \"L,R\" (e.g. 128,128 or -1,-1), got '%s'\n", v.c_str());
         }
+    } else if (arg == "--hikari-stride" || arg == "--hikari-refresh-stride") {
+        params.hikari_refresh_stride = std::stoi(ARGV_NEXT);
     } else if (arg == "--lid-backend") {
         params.lid_backend = ARGV_NEXT;
     } else if (arg == "--lid-model") {
@@ -580,6 +589,22 @@ static bool whisper_params_parse_arg_backend_vad(int argc, char** argv, int& i, 
         params.stream_continuous = true;
     } else if (arg == "--monitor") {
         params.stream_monitor = true;
+    } else {
+        return false;
+    }
+    return true;
+#undef ARGV_NEXT
+}
+
+// TTS sampling controls shared with the server and Session API.
+static bool whisper_params_parse_arg_tts_sampling(int argc, char** argv, int& i, whisper_params& params) {
+    std::string arg = argv[i];
+#define ARGV_NEXT (((i + 1) < argc) ? argv[++i] : requires_value_error(arg))
+    // --top-k/--top-p are generic aliases (#564: moss-diarize reads the same fields).
+    if (arg == "--tts-top-k" || arg == "--top-k") {
+        params.tts_top_k = std::stoi(ARGV_NEXT);
+    } else if (arg == "--tts-top-p" || arg == "--top-p") {
+        params.tts_top_p = std::stof(ARGV_NEXT);
     } else {
         return false;
     }
@@ -676,6 +701,8 @@ static bool whisper_params_parse_arg_streaming_tts(int argc, char** argv, int& i
         params.align_format = ARGV_NEXT;
     } else if (arg == "--align-only") {
         params.align_only = true;
+    } else if (arg == "--ultra-head") {
+        params.ultra_head = ARGV_NEXT;
     } else if (arg == "--align-granularity") {
         params.align_granularity = ARGV_NEXT;
     } else if (arg == "--text-file") {
@@ -1047,6 +1074,9 @@ static bool whisper_params_parse(int argc, char** argv, whisper_params& params) 
         if (whisper_params_parse_arg_backend_vad(argc, argv, i, params)) {
             continue;
         }
+        if (whisper_params_parse_arg_tts_sampling(argc, argv, i, params)) {
+            continue;
+        }
         if (whisper_params_parse_arg_streaming_tts(argc, argv, i, params)) {
             continue;
         }
@@ -1093,7 +1123,7 @@ static void whisper_print_usage(int /*argc*/, char** argv, const whisper_params&
             params.hotwords.empty() ? "" : params.hotwords.c_str());
     fprintf(out,
             "             --context TEXT        [%-7s] hotword/context text injected into the prompt "
-            "(vibevoice-asr only)\n",
+            "(qwen3, vibevoice-asr)\n",
             params.context.empty() ? "" : "set");
     fprintf(out,
             "             --prefix-text TEXT    [%-7s] granite incremental decoding: seed the transcript so "
@@ -1126,6 +1156,10 @@ static void whisper_print_usage(int /*argc*/, char** argv, const whisper_params&
             params.translate ? "true" : "false");
     fprintf(out, "  -di,       --diarize              [%-7s] stereo audio diarization\n",
             params.diarize ? "true" : "false");
+    fprintf(out,
+            "            --no-speaker-labels    [%-7s] diarize, but keep \"(speaker N)\" out of txt/srt/vtt/lrc text "
+            "(JSON keeps it)\n",
+            params.no_speaker_labels ? "true" : "false");
     fprintf(out, "  -tdrz,     --tinydiarize          [%-7s] enable tinydiarize (requires a tdrz model)\n",
             params.tinydiarize ? "true" : "false");
     fprintf(out, "  -nf,       --no-fallback          [%-7s] do not use temperature fallback while decoding\n",
@@ -1184,9 +1218,10 @@ static void whisper_print_usage(int /*argc*/, char** argv, const whisper_params&
             params.log_score ? "true" : "false");
     fprintf(out, "  -ng,       --no-gpu               [%-7s] disable GPU\n", params.use_gpu ? "false" : "true");
     fprintf(out, "  -dev N,    --device N             [%-7d] GPU device ID (default: 0)\n", params.gpu_device);
-    fprintf(out,
-            "  --gpu-backend NAME                [%-7s] force GPU backend: cuda|vulkan|metal|cpu (default: auto)\n",
-            params.gpu_backend.empty() ? "auto" : params.gpu_backend.c_str());
+    fprintf(
+        out,
+        "  --gpu-backend NAME                [%-7s] force GPU backend: cuda|vulkan|metal|cann|cpu (default: auto)\n",
+        params.gpu_backend.empty() ? "auto" : params.gpu_backend.c_str());
     fprintf(out, "  -fa,       --flash-attn           [%-7s] enable flash attention\n",
             params.flash_attn ? "true" : "false");
     fprintf(out, "  -nfa,      --no-flash-attn        [%-7s] disable flash attention\n",
@@ -1218,6 +1253,8 @@ static void whisper_print_usage(int /*argc*/, char** argv, const whisper_params&
     fprintf(out, "                                              language to speak, overrides -l)\n");
     fprintf(out, "             --no-punctuation       [%-7s] disable punctuation (canary, cohere)\n",
             params.punctuation ? "false" : "true");
+    fprintf(out, "             --transcript-mode MODE [%-7s] cohere_v2: verbatim (keeps fillers) or clean\n",
+            params.transcript_mode.empty() ? "verbatim" : params.transcript_mode.c_str());
     fprintf(out, "             --punc-model FNAME     [%-7s] punctuation GGUF: auto|firered|fullstop|punctuate-all\n",
             params.punc_model.c_str());
     fprintf(out, "             --truecase-model FNAME [%-7s] truecaser: auto (de) or path to .bin\n",
@@ -1246,6 +1283,10 @@ static void whisper_print_usage(int /*argc*/, char** argv, const whisper_params&
         params.lid_backend.c_str());
     fprintf(out, "  --lid-model FNAME                 [%-7s] optional LID model path (default ggml-tiny.bin)\n",
             params.lid_model.c_str());
+    fprintf(out,
+            "  --lid-full-recording              [%-7s] opt in to language detection across all 15 s windows; "
+            "duration-weighted vote (default: first 15 s)\n",
+            params.lid_full_recording ? "true" : "false");
     fprintf(out,
             "  --lid-on-transcript FNAME         [%-7s] post-ASR text LID. Path or "
             "'auto[:cld3|glotlid|lid-fasttext176]' (default cld3, auto-downloaded). "
@@ -1464,6 +1505,9 @@ static void whisper_print_usage(int /*argc*/, char** argv, const whisper_params&
             "frames (~80ms ea) — true windowed attn (O(T*window) mem, NeMo rel_pos_local_attn); "
             "-1,-1 = full. CRISPASR_FC_WINDOWED_ATTN=0 forces legacy masked-full\n",
             "model");
+    fprintf(out,
+            "             --hikari-stride N      [%-7d] hikari strided encoder refresh interval (0 = exact, K>0)\n",
+            params.hikari_refresh_stride);
     fprintf(out, "             --lcs-dedup VAL        [%-7s] sub-word LCS dedup across chunk boundaries: auto|on|off\n",
             params.lcs_dedup.c_str());
     fprintf(out,
@@ -1546,6 +1590,7 @@ static void whisper_print_usage(int /*argc*/, char** argv, const whisper_params&
             "                                                 --text-file - reads from stdin (auto-detects format);\n"
             "                                                 .json accepts CrispASR --output-json transcription\n"
             "                                                 -m/--backend, --vad, --max-len are unused here\n"
+            "             --ultra-head FNAME        optional Ultra local-head GGUF for --align-only\n"
             "             --align-granularity G     [auto   ] align-only output units: auto|word|segment\n"
             "                                                 (segment = re-timed input cues/segments;\n"
             "                                                 auto = segment for .srt/.json, word otherwise)\n");
@@ -1591,12 +1636,22 @@ static void whisper_print_usage(int /*argc*/, char** argv, const whisper_params&
             "moss-tts-local). Units are the backend's AR decode step, NOT samples or ms: one codec frame, "
             "12.5 Hz on the shipped models, so 80 ms each and N=25 floors at ~2 s. -1 = model default\n",
             params.tts_min_speech_tokens);
+    fprintf(out,
+            "             --tts-top-k, --top-k N   [%-7s] top-k cutoff (dia/tada/chatterbox/moss-tts/moss-diarize); "
+            "0 disables filtering\n",
+            "default");
     fprintf(
         out,
-        "             --tts-cfg-scale X        [%-7s] TTS CFG guidance scale (vibevoice/chatterbox/f5/tada/irodori; "
-        "irodori: text CFG (default 3.0); speaker CFG via CRISPASR_IRODORI_CFG_SPEAKER; "
-        "vibevoice: 0 = model default, try 1.5 or a new --seed to re-roll BGM onsets)\n",
+        "             --tts-top-p, --top-p X   [%-7s] nucleus threshold (dia/tada/chatterbox/moss-tts/moss-diarize); "
+        "1 disables filtering\n",
         "default");
+    fprintf(out,
+            "             --tts-cfg-scale X        [%-7s] TTS CFG guidance scale "
+            "(vibevoice/chatterbox/f5/tada/irodori/bt2-tts; "
+            "irodori: text CFG (default 3.0); speaker CFG via CRISPASR_IRODORI_CFG_SPEAKER; "
+            "bt2-tts: applies with --tts-instruct (default 1 = unguided, try 4); "
+            "vibevoice: 0 = model default, try 1.5 or a new --seed to re-roll BGM onsets)\n",
+            "default");
     fprintf(
         out,
         "             --tts-speed X            [%-7.2f] speaking-rate multiplier (kokoro/omnivoice/f5/piper/melotts/"
@@ -1799,6 +1854,8 @@ static void whisper_print_segment_callback(struct whisper_context* ctx, struct w
         if (params.diarize && pcmf32s.size() == 2) {
             speaker = estimate_diarization_speaker(pcmf32s, t0, t1);
         }
+        if (params.no_speaker_labels)
+            speaker.clear();
 
         if (params.print_colors) {
             for (int j = 0; j < whisper_full_n_tokens(ctx, i); ++j) {
@@ -1914,6 +1971,8 @@ static void output_txt(const std::vector<crispasr_segment>& segs, std::ofstream&
             const int64_t t1 = segs[i].t1;
             speaker = estimate_diarization_speaker(pcmf32s, t0, t1);
         }
+        if (params.no_speaker_labels)
+            speaker.clear();
 
         fout << speaker << text << "\n";
     }
@@ -1967,6 +2026,8 @@ static void output_srt(const std::vector<crispasr_segment>& segs, std::ofstream&
         if (speaker.empty() && params.diarize && pcmf32s.size() == 2) {
             speaker = estimate_diarization_speaker(pcmf32s, t0, t1);
         }
+        if (params.no_speaker_labels)
+            speaker.clear();
 
         fout << i + 1 + params.offset_n << "\n";
         fout << to_timestamp(t0, true) << " --> " << to_timestamp(t1, true) << "\n";
@@ -2537,6 +2598,11 @@ int main(int argc, char** argv) {
         whisper_print_usage(argc, argv, params, stderr);
         return 1;
     }
+    crispasr_output_set_speaker_labels(!params.no_speaker_labels);
+    if (!params.ultra_head.empty() && !params.align_only) {
+        fprintf(stderr, "crispasr: --ultra-head requires --align-only\n");
+        return 1;
+    }
 
     // Argument validation belongs before dispatch. This check used to sit after
     // every crispasr_run_backend() early return, so it only ever ran on the
@@ -2618,6 +2684,9 @@ int main(int argc, char** argv) {
     if (params.use_gpu) {
         if (params.gpu_backend != "cpu") {
             ggml_backend_load_all();
+            // #606: say why a shipped GPU plugin did not load instead of
+            // silently running on the CPU.
+            crispasr_report_unloaded_gpu_plugins(stderr, /*compact=*/true);
         }
         // Issue #214 — propagate --gpu-backend preference so every
         // backend's init picks the right GPU device instead of the
@@ -2628,8 +2697,17 @@ int main(int argc, char** argv) {
         // never prevented.
         if (!params.gpu_backend.empty()) {
             crispasr_set_gpu_backend_pref(params.gpu_backend.c_str());
+            if (ci_starts_with(params.gpu_backend.c_str(), "cann")) {
+                crispasr_set_gpu_device_pref(params.gpu_device);
+            }
         }
     }
+
+    // #560: --detect-language is an exit action, including when -m names an
+    // invalid or absent ASR model. Route before --hf-repo and model dispatch so
+    // only the selected LID provider may resolve/load a model.
+    if (params.detect_language && !params.server && !params.dry_run_resolve)
+        return crispasr_run_lid_only(params);
 
     // Issue #128 — resolve --hf-repo / --hf-file early, before any
     // model-path interpretation downstream. Synthesise the HF resolve
@@ -2812,6 +2890,11 @@ int main(int argc, char** argv) {
     {
         const bool explicit_backend = !params.backend.empty();
         const bool model_is_auto = is_auto_model_arg(params.model);
+
+        // #551: do not fall through to legacy Whisper or a forced incompatible
+        // loader when a known unsupported GGUF yields an empty detector result.
+        if (!model_is_auto && core_parakeet_gguf::reject_external_file(params.model.c_str()))
+            return 11;
 
         bool auto_detected_non_whisper = false;
         if (!explicit_backend && !model_is_auto) {
@@ -3124,7 +3207,7 @@ int main(int argc, char** argv) {
             wparams.suppress_nst = params.suppress_nst;
 
             // Resolve `--vad` without `--vad-model` to the canonical
-            // ggml-silero-v6.2.0.bin in the cache, downloading on first
+            // ggml-silero-v6.3.0.bin in the cache, downloading on first
             // use — matches the auto-cache UX of every non-whisper
             // backend (#33). Path must outlive whisper_full(); kept on
             // this stack frame.
