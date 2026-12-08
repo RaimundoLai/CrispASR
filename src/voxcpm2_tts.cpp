@@ -6149,7 +6149,10 @@ static std::vector<int32_t> vox_tokenize(const vox_tokenizer& tok, const std::st
 static bool vox_is_host_tensor(const char* name, void*) {
     // RALM keeps its host blocks: its prefill runs eagerly on the CPU even
     // with a GPU backend (ralm_prefill_multi).
-    return strstr(name, ".blk.") == nullptr || strncmp(name, "ralm.", 5) == 0;
+    // The VAE encoder ("vae.enc.blk.*") also stays on the host: its
+    // weight-norm fold and the CPU encode path dereference tensor->data, so
+    // dropping it crashes voice cloning on discrete GPUs (CUDA / Vulkan).
+    return strstr(name, ".blk.") == nullptr || strncmp(name, "ralm.", 5) == 0 || strncmp(name, "vae.", 4) == 0;
 }
 
 static bool vox_is_vae_tensor(const char* name, void*) {
