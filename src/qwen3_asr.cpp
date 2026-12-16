@@ -657,7 +657,17 @@ static crisp_audio_context* qwen3_asr_get_audio(qwen3_asr_context* ctx) {
     p.use_gpu = ctx->params.use_gpu;
     p.tensor_prefix = "audio.";
     p.meta_prefix = "qwen3asr.audio."; // qwen3-asr's hparam namespace
-    ctx->audio_ca = crisp_audio_init_from_file(ctx->model_path.c_str(), &p);
+    // The model load above already holds the audio tower ("audio.*"); lend it
+    // instead of loading it again. A second load mapped the whole GGUF into a
+    // second Metal buffer and residency set (twice the model's wired memory).
+    // audio_ca is freed in qwen3_asr_free before model.buf, so the borrowed
+    // tensors outlive it.
+    auto lookup = [](const char* name, void* user) -> ggml_tensor* {
+        const auto& tensors = static_cast<qwen3_asr_context*>(user)->model.tensors;
+        auto it = tensors.find(name);
+        return it != tensors.end() ? it->second : nullptr;
+    };
+    ctx->audio_ca = crisp_audio_init_from_tensors(ctx->model_path.c_str(), &p, lookup, ctx);
     return ctx->audio_ca;
 }
 

@@ -72,6 +72,21 @@ struct crisp_audio_params crisp_audio_params_default(void);
 // Returns NULL on failure. Caller must free with crisp_audio_free().
 struct crisp_audio_context* crisp_audio_init_from_file(const char* gguf_path, const struct crisp_audio_params* params);
 
+struct ggml_tensor;
+
+// Looks up a weight by its full GGUF name (prefix included). Returns NULL when
+// the tensor is absent.
+typedef struct ggml_tensor* (*crisp_audio_tensor_lookup)(const char* name, void* user);
+
+// Build the encoder over weights a host runtime already loaded from the same
+// GGUF (qwen3-asr loads the whole file, audio tower included). Hparams are
+// still read from the GGUF metadata; no weight is loaded or mapped again.
+// The tensors are borrowed: they must outlive the returned context, and
+// crisp_audio_free() leaves them alone. Returns NULL on failure.
+struct crisp_audio_context* crisp_audio_init_from_tensors(const char* gguf_path,
+                                                          const struct crisp_audio_params* params,
+                                                          crisp_audio_tensor_lookup lookup, void* user);
+
 void crisp_audio_free(struct crisp_audio_context* ctx);
 
 // Compute the log-mel spectrogram from raw 16 kHz mono float32 PCM.

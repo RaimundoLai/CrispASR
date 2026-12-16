@@ -226,7 +226,10 @@ const char* default_or(const char* p, const char* d) {
 // Model loading — pull weights + hparams from the GGUF.
 // ---------------------------------------------------------------------------
 
-bool load_model(crisp_audio_context& ctx, const char* path, const crisp_audio_params& params) {
+// lookup != nullptr: bind borrowed tensors from the host runtime instead of
+// loading this tower's weights from the file (crisp_audio_init_from_tensors).
+bool load_model(crisp_audio_context& ctx, const char* path, const crisp_audio_params& params,
+                crisp_audio_tensor_lookup lookup, void* lookup_user) {
     const std::string tprefix = default_or(params.tensor_prefix, "audio.");
     const std::string mprefix = default_or(params.meta_prefix, "crisp_audio.");
 
@@ -288,22 +291,29 @@ bool load_model(crisp_audio_context& ctx, const char* path, const crisp_audio_pa
     // audio tower, and the host runtime loads that itself. load_weights() here
     // uploaded the entire file a second time: on a GPU backend a duplicate of
     // the LLM in VRAM (~5 GB for Raon-Speech-9B Q4_K).
-    core_gguf::WeightLoad wl;
-    struct Prefix {
-        std::string p;
-    } pre{tprefix};
-    auto in_tower = [](const char* name, void* user) {
-        const std::string& p = static_cast<Prefix*>(user)->p;
-        return std::strncmp(name, p.c_str(), p.size()) == 0;
-    };
-    if (!core_gguf::load_weights_filtered(path, ctx.backend, in_tower, &pre, "crisp_audio", wl)) {
-        return false;
+    //
+    // With borrowed tensors nothing is loaded: on Metal even the filtered load
+    // wraps the whole file mapping in a second MTLBuffer and residency set.
+    if (!lookup) {
+        core_gguf::WeightLoad wl;
+        struct Prefix {
+            std::string p;
+        } pre{tprefix};
+        auto in_tower = [](const char* name, void* user) {
+            const std::string& p = static_cast<Prefix*>(user)->p;
+            return std::strncmp(name, p.c_str(), p.size()) == 0;
+        };
+        if (!core_gguf::load_weights_filtered(path, ctx.backend, in_tower, &pre, "crisp_audio", wl)) {
+            return false;
+        }
+        ctx.model_ctx = wl.ctx;
+        ctx.model_buf = wl.buf;
+        ctx.tensors = std::move(wl.tensors);
     }
-    ctx.model_ctx = wl.ctx;
-    ctx.model_buf = wl.buf;
-    ctx.tensors = std::move(wl.tensors);
 
     auto get = [&](const std::string& name) -> ggml_tensor* {
+        if (lookup)
+            return lookup(name.c_str(), lookup_user);
         auto it = ctx.tensors.find(name);
         return it != ctx.tensors.end() ? it->second : nullptr;
     };
@@ -644,7 +654,8 @@ struct crisp_audio_params crisp_audio_params_default(void) {
     return p;
 }
 
-struct crisp_audio_context* crisp_audio_init_from_file(const char* gguf_path, const struct crisp_audio_params* params) {
+static struct crisp_audio_context* crisp_audio_init_impl(const char* gguf_path, const struct crisp_audio_params* params,
+                                                         crisp_audio_tensor_lookup lookup, void* lookup_user) {
     if (!gguf_path)
         return nullptr;
     crisp_audio_params eff = params ? *params : crisp_audio_params_default();
@@ -671,7 +682,7 @@ struct crisp_audio_context* crisp_audio_init_from_file(const char* gguf_path, co
         core_cpu_backend::set_n_threads(ctx->backend, ctx->n_threads);
     }
 
-    if (!load_model(*ctx, gguf_path, eff)) {
+    if (!load_model(*ctx, gguf_path, eff, lookup, lookup_user)) {
         crisp_audio_free(ctx);
         return nullptr;
     }
@@ -703,6 +714,18 @@ struct crisp_audio_context* crisp_audio_init_from_file(const char* gguf_path, co
                 ctx->hp.n_mels, ctx->hp.n_window);
     }
     return ctx;
+}
+
+struct crisp_audio_context* crisp_audio_init_from_file(const char* gguf_path, const struct crisp_audio_params* params) {
+    return crisp_audio_init_impl(gguf_path, params, nullptr, nullptr);
+}
+
+struct crisp_audio_context* crisp_audio_init_from_tensors(const char* gguf_path,
+                                                          const struct crisp_audio_params* params,
+                                                          crisp_audio_tensor_lookup lookup, void* user) {
+    if (!lookup)
+        return nullptr;
+    return crisp_audio_init_impl(gguf_path, params, lookup, user);
 }
 
 void crisp_audio_free(struct crisp_audio_context* ctx) {
