@@ -308,3 +308,135 @@ TEST_CASE("crisp_audio_free unmaps the CPU mmap path's weight region", "[unit][c
     crisp_audio_free(ctx);
     REQUIRE(count_regions_backed_by(fx.abs) == 0);
 }
+
+// ─── crisp_audio_init_from_tensors: the borrowed-weights entry point ──────────
+//
+// qwen3_asr loads the whole GGUF, audio tower included, and lends those tensors
+// to crisp_audio instead of letting it load them again (on Metal a second load
+// wrapped the whole file mapping in a second MTLBuffer and residency set). The
+// same region oracle pins both halves of that contract: the borrowed init maps
+// nothing of its own, and crisp_audio_free leaves the lender's mapping alone.
+
+namespace {
+
+struct Borrowed {
+    const core_gguf::tensor_map* tensors = nullptr;
+    int lookups = 0;
+    bool refuse_all = false;
+};
+
+ggml_tensor* lookup_borrowed(const char* name, void* user) {
+    Borrowed* b = static_cast<Borrowed*>(user);
+    b->lookups++;
+    if (b->refuse_all)
+        return nullptr;
+    auto it = b->tensors->find(name);
+    return it != b->tensors->end() ? it->second : nullptr;
+}
+
+ggml_backend_t backend_of_type(enum ggml_backend_dev_type type) {
+    ggml_backend_dev_t dev = ggml_backend_dev_by_type(type);
+    return dev ? ggml_backend_dev_init(dev, nullptr) : nullptr;
+}
+
+// The fixture fills each tensor with its element index: element 1 holds 1.0f.
+float element_1_of(ggml_tensor* t) {
+    float v = 0.0f;
+    ggml_backend_tensor_get(t, &v, sizeof(float), sizeof(float));
+    return v;
+}
+
+// Loads the fixture as the lender would, borrows it into crisp_audio, frees the
+// borrower, and checks the lender's mapping and data are untouched throughout.
+void borrow_and_release(const char* file, bool use_gpu) {
+    test_setenv("CRISPASR_GGUF_MMAP", "1");
+
+    Fixture fx(file, /*loadable=*/true);
+    ggml_backend_t backend = backend_of_type(use_gpu ? GGML_BACKEND_DEVICE_TYPE_GPU : GGML_BACKEND_DEVICE_TYPE_CPU);
+    REQUIRE(backend != nullptr);
+
+    core_gguf::WeightLoad wl;
+    REQUIRE(core_gguf::load_weights(fx.rel.c_str(), backend, "test-crisp-audio-borrowed", wl));
+    const size_t lender_regions = count_regions_backed_by(fx.abs);
+    REQUIRE(lender_regions >= 1);
+
+    Borrowed b;
+    b.tensors = &wl.tensors;
+    crisp_audio_params p = quiet_params(use_gpu);
+    crisp_audio_context* ctx = crisp_audio_init_from_tensors(fx.rel.c_str(), &p, lookup_borrowed, &b);
+    REQUIRE(ctx != nullptr);
+    // Positive control: the weights really came through the lookup.
+    REQUIRE(b.lookups > 0);
+    REQUIRE(crisp_audio_d_model(ctx) == (int)kDModel);
+    // Nothing of the file was mapped a second time.
+    REQUIRE(count_regions_backed_by(fx.abs) == lender_regions);
+
+    crisp_audio_free(ctx);
+    // The lender's mapping and data survive the borrower.
+    REQUIRE(count_regions_backed_by(fx.abs) == lender_regions);
+    auto it = wl.tensors.find("audio.conv.1.weight");
+    REQUIRE(it != wl.tensors.end());
+    REQUIRE(element_1_of(it->second) == 1.0f);
+
+    core_gguf::free_weights(wl);
+    REQUIRE(count_regions_backed_by(fx.abs) == 0);
+    ggml_backend_free(backend);
+}
+
+} // namespace
+
+TEST_CASE("crisp_audio_init_from_tensors refuses a null lookup", "[unit][crisp-audio-borrowed]") {
+    Fixture fx("crispasr_test_crisp_audio_null_lookup.gguf", /*loadable=*/true);
+    crisp_audio_params p = quiet_params(/*use_gpu=*/false);
+    REQUIRE(crisp_audio_init_from_tensors(fx.rel.c_str(), &p, nullptr, nullptr) == nullptr);
+}
+
+TEST_CASE("borrowed tensors on the CPU: no second mapping, and the lender keeps them",
+          "[unit][crisp-audio-borrowed]") {
+    if (!region_probe_available()) {
+        SUCCEED("region enumeration unavailable on this platform");
+        return;
+    }
+    borrow_and_release("crispasr_test_crisp_audio_borrowed_cpu.gguf", /*use_gpu=*/false);
+}
+
+TEST_CASE("borrowed tensors on the zero-copy GPU path: no second mapping, and the lender keeps them",
+          "[unit][crisp-audio-borrowed]") {
+    if (!region_probe_available()) {
+        SUCCEED("region enumeration unavailable on this platform");
+        return;
+    }
+    if (!host_ptr_gpu_available()) {
+        SUCCEED("no GPU device advertising buffer_from_host_ptr");
+        return;
+    }
+    borrow_and_release("crispasr_test_crisp_audio_borrowed_gpu.gguf", /*use_gpu=*/true);
+}
+
+TEST_CASE("a borrowed init missing its tensors fails without touching the lender", "[unit][crisp-audio-borrowed]") {
+    if (!region_probe_available()) {
+        SUCCEED("region enumeration unavailable on this platform");
+        return;
+    }
+    test_setenv("CRISPASR_GGUF_MMAP", "1");
+
+    Fixture fx("crispasr_test_crisp_audio_borrowed_missing.gguf", /*loadable=*/true);
+    ggml_backend_t backend = backend_of_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+    REQUIRE(backend != nullptr);
+    core_gguf::WeightLoad wl;
+    REQUIRE(core_gguf::load_weights(fx.rel.c_str(), backend, "test-crisp-audio-borrowed-missing", wl));
+    const size_t lender_regions = count_regions_backed_by(fx.abs);
+    REQUIRE(lender_regions >= 1);
+
+    Borrowed b;
+    b.tensors = &wl.tensors;
+    b.refuse_all = true;
+    crisp_audio_params p = quiet_params(/*use_gpu=*/false);
+    REQUIRE(crisp_audio_init_from_tensors(fx.rel.c_str(), &p, lookup_borrowed, &b) == nullptr);
+    REQUIRE(b.lookups > 0);
+    REQUIRE(count_regions_backed_by(fx.abs) == lender_regions);
+
+    core_gguf::free_weights(wl);
+    REQUIRE(count_regions_backed_by(fx.abs) == 0);
+    ggml_backend_free(backend);
+}

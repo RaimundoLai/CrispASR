@@ -181,3 +181,47 @@ TEST_CASE("repeated load/free cycles leave no mapping behind", "[unit][gguf-mapp
 
     ggml_backend_free(backend);
 }
+
+TEST_CASE("freeing weights frees the zero-copy GPU path's device buffer too", "[unit][gguf-mapping]") {
+    test_setenv("CRISPASR_GGUF_MMAP", "1");
+
+    // Unmapping the file is half of the release. The other half is the
+    // device's buffer over it: on Metal an MTLBuffer and a residency set that
+    // ggml keeps asking the kernel to make resident until the buffer is freed.
+    // The device's allocated size is the oracle (on Metal what the device
+    // reports as free is recommendedMaxWorkingSetSize - currentAllocatedSize).
+    ggml_backend_t backend = init_host_ptr_gpu_backend();
+    if (!backend) {
+        SUCCEED("no GPU device advertising buffer_from_host_ptr — the path does not exist here");
+        return;
+    }
+    ggml_backend_dev_t dev = ggml_backend_get_device(backend);
+    REQUIRE(dev != nullptr);
+    Fixture fx("crispasr_test_mapping_gpu_buffer.gguf");
+
+    auto device_free = [dev]() {
+        size_t free = 0, total = 0;
+        ggml_backend_dev_memory(dev, &free, &total);
+        return free;
+    };
+    const size_t before = device_free();
+
+    // The fixture holds 4 MiB of weights. The device's total is process-wide,
+    // so allow small unrelated changes, far below what one leaked buffer costs.
+    constexpr size_t kWeights = (size_t)4 * 262144 * sizeof(float);
+    constexpr size_t kSlack = 256 * 1024;
+    for (int i = 0; i < 3; i++) {
+        core_gguf::WeightLoad wl;
+        REQUIRE(core_gguf::load_weights(fx.rel.c_str(), backend, "test-map-gpu-buffer", wl));
+        // Positive control: the load really allocated on the device. Without
+        // it a backend that does not count host-pointer buffers would satisfy
+        // the check below having never held the buffer under test.
+        const size_t loaded = device_free();
+        REQUIRE(loaded + kWeights - kSlack <= before);
+        core_gguf::free_weights(wl);
+        const size_t after = device_free();
+        REQUIRE(after + kSlack >= before);
+    }
+
+    ggml_backend_free(backend);
+}

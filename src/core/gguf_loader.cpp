@@ -1024,6 +1024,14 @@ void release_weight_buffer(ggml_backend_buffer_t& buf) {
     // existing caller contract — ggml_metal_buffer_free already vm_deallocates
     // the host pages of a buffer it owns, so "no work referencing this buffer
     // may still be in flight" is a precondition every caller already meets.
+    //
+    // The entry is already taken, so gpu_mmap_free_buffer_wrapper would find
+    // nothing and skip the backend's own free: the MTLBuffer and its residency
+    // set would outlive the mapping, and ggml's heartbeat would keep asking
+    // the kernel to make the unmapped file resident. Put the backend's free
+    // back before freeing.
+    if (h.orig_free_buffer)
+        buf->iface.free_buffer = h.orig_free_buffer;
     ggml_backend_buffer_free(buf);
     buf = nullptr;
     unmap_region(h.base, h.size);
