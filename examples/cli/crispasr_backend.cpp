@@ -67,6 +67,7 @@ std::unique_ptr<CrispasrBackend> crispasr_make_htdemucs_backend();
 std::unique_ptr<CrispasrBackend> crispasr_make_mel_band_roformer_backend();
 std::unique_ptr<CrispasrBackend> crispasr_make_mini_bs_roformer_backend();
 std::unique_ptr<CrispasrBackend> crispasr_make_voice_isolator_backend();
+std::unique_ptr<CrispasrBackend> crispasr_make_mt_sidon_backend();
 std::unique_ptr<CrispasrBackend> crispasr_make_scnet_backend();
 std::unique_ptr<CrispasrBackend> crispasr_make_crepe_backend();
 std::unique_ptr<CrispasrBackend> crispasr_make_btc_chords_backend();
@@ -141,9 +142,11 @@ std::unique_ptr<CrispasrBackend> crispasr_create_backend(const std::string& requ
     const std::string name = core_backend::canonical_runtime_name(requested_name);
     // "tiron" (#295) is a Whisper large-v3 checkpoint with inline <|speakerN|>
     // markers — it runs on the whisper backend, which auto-detects the speaker
-    // vocab and enables the tiron constrained-decoding grammar. The alias only
-    // affects the model-registry lookup + CLI dispatch.
-    if (name == "whisper" || name == "tiron")
+    // vocab and enables the tiron constrained-decoding grammar. "thewhisper"
+    // (#623, TheStageAI/thewhisper-large-v3-turbo) is a standard Whisper
+    // large-v3-turbo checkpoint (CC-BY-4.0) on the same whisper backend.
+    if (name == "whisper" || name == "tiron" || name == "thewhisper" || name == "thewhisper-large-v3-turbo" ||
+        name == "thewhisper_large_v3_turbo")
         return crispasr_make_whisper_backend();
     if (name == "gigaam" || name == "gigaam-v3" || name == "gigaam3" || name == "gigaam-v4" || name == "gigaam4" ||
         name == "gigaam-multilingual-v2" || name == "gigaam-mlv2")
@@ -190,11 +193,11 @@ std::unique_ptr<CrispasrBackend> crispasr_create_backend(const std::string& requ
         name == "mega_asr" || name == "megaasr" || name == "raon-speech" || name == "raon-speech-9b" ||
         name == "raon_speech" || name == "rumble-2-flash" || name == "rumble2" || name == "rumble" ||
         name == "confucius4-r2t2" || name == "confucius4_r2t2" || name == "r2t2" || name == "oruk-fourier-2b" ||
-        name == "oruk-fourier" || name == "oruk")
-        return crispasr_make_qwen3_backend(name == "qwen3" || name == "qwen3-1.7b" || name == "qwen3_1.7b" ||
-                                           name == "qwen3_17b" || name == "confucius4-r2t2" ||
-                                           name == "confucius4_r2t2" || name == "r2t2" || name == "oruk-fourier-2b" ||
-                                           name == "oruk-fourier" || name == "oruk");
+        name == "oruk-fourier" || name == "oruk" || name == "odesa-1-mini" || name == "odesa")
+        return crispasr_make_qwen3_backend(
+            name == "qwen3" || name == "qwen3-1.7b" || name == "qwen3_1.7b" || name == "qwen3_17b" ||
+            name == "confucius4-r2t2" || name == "confucius4_r2t2" || name == "r2t2" || name == "oruk-fourier-2b" ||
+            name == "oruk-fourier" || name == "oruk" || name == "odesa-1-mini" || name == "odesa");
     if (name == "fastconformer-ctc" || name == "fastconformer_ctc" || name == "canary-ctc" || name == "canary_ctc")
         return crispasr_make_fastconformer_ctc_backend();
     if (name == "wav2vec2" || name == "hubert" || name == "data2vec")
@@ -317,6 +320,8 @@ std::unique_ptr<CrispasrBackend> crispasr_create_backend(const std::string& requ
     if (name == "voice-isolator" || name == "voice_isolator" || name == "inworld-voice-isolator" ||
         name == "voice-isolator-realtime")
         return crispasr_make_voice_isolator_backend();
+    if (name == "mtsidon" || name == "mt-sidon" || name == "mt_sidon")
+        return crispasr_make_mt_sidon_backend();
     if (name == "mel-band-roformer" || name == "mel_band_roformer" || name == "melbandroformer" || name == "mbr")
         return crispasr_make_mel_band_roformer_backend();
     if (name == "crepe" || name == "crepe-tiny" || name == "crepe-full" || name == "pitch")
@@ -552,6 +557,7 @@ std::vector<std::string> crispasr_list_backends() {
         "mel-band-roformer",
         "mini-bs-roformer",
         "voice-isolator",
+        "mtsidon",
         "scnet",
         "crepe",
         "btc-chords",
@@ -786,6 +792,8 @@ static std::string detect_backend_unchecked(const std::string& model_path) {
         return "mini-bs-roformer";
     if (contains_ci("voice-isolator") || contains_ci("voice_isolator"))
         return "voice-isolator";
+    if (contains_ci("mt-sidon") || contains_ci("mt_sidon") || contains_ci("mtsidon"))
+        return "mtsidon";
     if (contains_ci("mel-band-roformer") || contains_ci("mel_band_roformer") || contains_ci("roformer"))
         return "mel-band-roformer";
     if (contains_ci("crepe"))
@@ -884,6 +892,10 @@ static std::string detect_backend_unchecked(const std::string& model_path) {
         return "qwen3"; // #602 Reson8 Rumble-2-Flash (Qwen3-ASR fine-tune)
     if (contains_ci("oruk-fourier") || contains_ci("oruk_fourier"))
         return "qwen3"; // #623 oruk Fourier-2B (Qwen3-ASR-1.7B fine-tune)
+    if (contains_ci("odesa"))
+        return "qwen3"; // SperoAI Odesa-1 Mini (Qwen3-ASR-1.7B English fine-tune)
+    if (contains_ci("thewhisper"))
+        return "whisper"; // #623 TheStageAI/thewhisper-large-v3-turbo (Whisper large-v3-turbo)
     if (contains_ci("f5-tts") || contains_ci("f5tts") || contains_ci("F5TTS") || contains_ci("raon"))
         return "f5-tts"; // #387 Raon-OpenTTS rides the f5-tts runtime
     if (contains_ci("pocket-tts") || contains_ci("pocket_tts") || contains_ci("pockettts"))

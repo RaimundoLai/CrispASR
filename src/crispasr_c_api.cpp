@@ -16,7 +16,8 @@
 #include "core/win_compat.h"
 #include "core/arch_backend_map.h" // #335: general.architecture → backend table, SHARED with the CLI
 #include "core/backend_aliases.h"
-#include "core/gap_fill_policy.h" // #605: gap-fill policy, SHARED with the CLI
+#include "core/gap_fill_policy.h"  // #605: gap-fill policy, SHARED with the CLI
+#include "core/utterance_stream.h" // stream kind 4: VAD utterances over offline backends
 #include "core/parakeet_gguf.h"
 #include "core/bpe.h"
 #include "core/utf8.h"
@@ -87,6 +88,7 @@
 #include "core/greedy_decode.h"       // Shared autoregressive greedy decode helper
 #include "core/lang_names.h"          // Shared ISO-639-1 → English language-name map
 #include "core/tts_lang.h"            // Chatterbox cross-lingual clone predicate
+#include "core/loop_guard.h"          // core_loop_guard::Guard: a decoder loop caught while it is decoded
 #include "core/ngram_loop_fix.h"      // core_ngram::fix_loops (issue #218, mirrors CLI adapters)
 #include "core/crispasr_c2pa.h"       // C2PA Content Credentials signing (shared with CLI; #260)
 #include "core/crispasr_wav_writer.h" // WAV container + AI-provenance INFO tag (interop floor)
@@ -418,6 +420,10 @@
 #if __has_include("mini_bs_roformer.h")
 #include "mini_bs_roformer.h"
 #define CA_HAVE_MINI_BS_ROFORMER 1
+#endif
+#if __has_include("mt_sidon.h")
+#include "mt_sidon.h"
+#define CA_HAVE_MT_SIDON 1
 #endif
 #if __has_include("voice_isolator.h")
 #include "voice_isolator.h"
@@ -1147,6 +1153,8 @@ struct crispasr_stream {
     int64_t decode_counter = 0;
 
     double stream_time_s = 0.0; // total audio fed, in seconds
+    // Utterance streams (kind 4): bytes of out_text that are committed and will not change; -1 = not tracked.
+    int64_t committed_bytes = -1;
 
     // PLAN #62c — opaque kyutai_stt_stream*; when set, all crispasr_stream_*
     // functions route to the kyutai backend instead of whisper. Mutually
@@ -1497,6 +1505,13 @@ CA_EXPORT int crispasr_stream_get_text(crispasr_stream* s, char* out_text, int o
     if (out_counter)
         *out_counter = s->decode_counter;
     return (int)s->out_text.size();
+}
+
+// Bytes at the start of the text from crispasr_stream_get_text that are committed and will
+// not change any more (utterance streams, kind 4); the rest is the current partial.
+// -1 when the stream does not distinguish committed from partial text.
+CA_EXPORT int64_t crispasr_stream_get_committed_bytes(crispasr_stream* s) {
+    return s ? s->committed_bytes : -1;
 }
 
 /// Force a decode on whatever audio is currently buffered, regardless of
@@ -1999,6 +2014,8 @@ struct crispasr_session {
     // capabilities matrix items that were previously CLI-only). Per-call
     // args still win when supplied; these are the fallback.
     std::string source_language; // canary/cohere/voxtral source-lang hint
+    std::string transcript_mode; // "" = backend default; Cohere Transcribe 2: "verbatim" | "clean"
+    bool word_timestamps = true; // backends whose word times cost extra work (Cohere Transcribe 2) skip them when false
     std::string target_language; // canary/cohere/voxtral target-lang (≠ source ⇒ translate)
     // #329: the language a voice-cloning REFERENCE clip is spoken in. Distinct
     // from source_language, which for TTS already serves as the output-language
@@ -2042,7 +2059,7 @@ struct crispasr_session {
     // autochunk_enabled: -1 = unset (use CRISPASR_SESSION_AUTOCHUNK or default true),
     //                     0 = explicitly disabled,
     //                     1 = explicitly enabled.
-    // autochunk_seconds:  0 = unset (use CRISPASR_SESSION_CHUNK_SECONDS or default 30),
+    // autochunk_seconds:  0 = unset (use CRISPASR_SESSION_CHUNK_SECONDS or the backend default),
     //                    >0 = explicit chunk window in seconds.
     int autochunk_enabled = -1;
     int autochunk_seconds = 0;
@@ -2389,6 +2406,12 @@ struct crispasr_session {
     std::vector<std::vector<float>> vi_stems;
     int vi_n_samples = 0;
 #endif
+#ifdef CA_HAVE_MT_SIDON
+    // #675: mono stems duplicated to L=R, like the voice isolator's.
+    mt_sidon_context* mts_ctx = nullptr;
+    std::vector<std::vector<float>> mts_stems;
+    int mts_n_samples = 0;
+#endif
 #ifdef CA_HAVE_HTDEMUCS
     htdemucs_context* htdemucs_ctx = nullptr;
     htdemucs_result* htdemucs_last_result = nullptr;
@@ -2624,6 +2647,10 @@ struct crispasr_session_result {
     std::vector<float> logits;
     int n_logit_vocab = 0;
     int n_logit_frames = 0;
+    // The decoder fell into a repetition loop that the loop guard could not
+    // repair, so decoding stopped early and the text misses the speech after
+    // the loop. transcribe_autochunk decodes such a piece again in halves.
+    bool looped = false;
 };
 
 // #533: finalize assembled strings before publishing callbacks or results.
@@ -2807,6 +2834,17 @@ static void _fire_token_callbacks(crispasr_session* s, const std::vector<ca_toke
     for (int i = 0; i < (int)toks.size(); ++i) {
         s->token_cb(toks[i].text.c_str(), i, s->token_ud);
     }
+}
+
+// Fire the session's per-token callback for each word of `r`, for backends
+// that report words rather than tokens.
+static void _fire_word_callbacks(crispasr_session* s, const crispasr_session_result* r) {
+    if (!s || !r || !s->token_cb)
+        return;
+    int tok_idx = 0;
+    for (const auto& seg : r->segments)
+        for (const auto& w : seg.words)
+            s->token_cb(w.text.c_str(), tok_idx++, s->token_ud);
 }
 
 // Thin alias — delegates to core_bpe::token_bytes_to_utf8() (§175 DRY).
@@ -3645,6 +3683,22 @@ CA_EXPORT crispasr_session* crispasr_session_open_explicit(const char* model_pat
         vp.gpu_device = crispasr_gpu_device_pref_storage();
         s->vi_ctx = voice_isolator_init_from_file(model_path, vp);
         if (!s->vi_ctx) {
+            delete s;
+            return nullptr;
+        }
+        return s;
+    }
+#endif
+#ifdef CA_HAVE_MT_SIDON
+    if (s->backend == "mtsidon" || s->backend == "mt-sidon" || s->backend == "mt_sidon") {
+        // The Nemotron-3-Diarization GGUF is looked up next to the model.
+        s->backend = "mtsidon";
+        auto mp = mt_sidon_default_params();
+        mp.n_threads = s->n_threads;
+        mp.use_gpu = g_open_use_gpu_tls;
+        mp.gpu_device = crispasr_gpu_device_pref_storage();
+        s->mts_ctx = mt_sidon_init_from_file(model_path, mp);
+        if (!s->mts_ctx) {
             delete s;
             return nullptr;
         }
@@ -5457,6 +5511,9 @@ CA_EXPORT int crispasr_session_available_backends(char* out_csv, int out_cap) {
 #ifdef CA_HAVE_VOICE_ISOLATOR
     list += ",voice-isolator";
 #endif
+#ifdef CA_HAVE_MT_SIDON
+    list += ",mtsidon";
+#endif
 #ifdef CA_HAVE_CREPE
     list += ",crepe";
 #endif
@@ -5669,25 +5726,44 @@ template <typename Ctx>
 static crispasr_session_result* run_voxtral_family(Ctx* ctx, const VoxtralFamilyOps<Ctx>& ops, const float* pcm,
                                                    int n_samples, const std::string& language,
                                                    const std::string& ask = std::string(), int beam_size = 1,
-                                                   float temperature = 0.0f, uint64_t seed = 0) {
+                                                   float temperature = 0.0f, uint64_t seed = 0, int max_new = 512) {
     auto* r = new crispasr_session_result();
     r->segments.reserve(1);
 
-    // 1. Mel spectrogram.
-    int n_mels = 0, T_mel = 0;
-    float* mel = ops.compute_mel(ctx, pcm, n_samples, &n_mels, &T_mel);
-    if (!mel) {
-        delete r;
-        return nullptr;
-    }
-
-    // 2. Audio encoder.
-    int N_enc = 0, enc_dim = 0;
-    float* audio_embeds = ops.run_encoder(ctx, mel, n_mels, T_mel, &N_enc, &enc_dim);
-    std::free(mel);
-    if (!audio_embeds) {
-        delete r;
-        return nullptr;
+    // 1.+2. Mel spectrogram and audio encoder, one 30 s window at a time (the
+    // encoder takes 3000 mel frames). The windows' embeddings are concatenated
+    // into one audio run that the LLM decodes in one context, as the CLI's
+    // crispasr_run_voxtral_style_pipeline_streamed does. Up to 30 s (and for
+    // an empty buffer) this is the single call it was before.
+    constexpr int kWindowSamples = 30 * 16000;
+    const int n_windows = std::max(1, (n_samples + kWindowSamples - 1) / kWindowSamples);
+    std::vector<float> audio_embeds;
+    int N_enc = 0, enc_dim = 0, n_per_window = 0;
+    for (int w = 0; w < n_windows; w++) {
+        const int start = w * kWindowSamples;
+        const int len = std::min(kWindowSamples, n_samples - start);
+        int n_mels = 0, T_mel = 0;
+        float* mel = ops.compute_mel(ctx, pcm + start, len, &n_mels, &T_mel);
+        if (!mel) {
+            delete r;
+            return nullptr;
+        }
+        int n_win = 0, dim = 0;
+        float* emb = ops.run_encoder(ctx, mel, n_mels, T_mel, &n_win, &dim);
+        std::free(mel);
+        if (!emb || (w > 0 && (dim != enc_dim || n_win != n_per_window))) {
+            std::free(emb);
+            delete r;
+            return nullptr;
+        }
+        if (w == 0) {
+            n_per_window = n_win;
+            audio_embeds.reserve((size_t)n_windows * (size_t)n_win * (size_t)dim);
+        }
+        enc_dim = dim;
+        N_enc += n_win;
+        audio_embeds.insert(audio_embeds.end(), emb, emb + (size_t)n_win * (size_t)dim);
+        std::free(emb);
     }
 
     // 3. Tokenize prefix + build audio-pad run + tokenize suffix.
@@ -5697,11 +5773,17 @@ static crispasr_session_result* run_voxtral_family(Ctx* ctx, const VoxtralFamily
     // audio-LLM answers free-form ("Summarize the speaker's tone",
     // "What did they say about Z"). Without it: the historical
     // `[/INST]lang:<X>[TRANSCRIBE]` template that asks for a verbatim
-    // transcript in the target language.
+    // transcript in the target language. "auto" leaves the lang: marker
+    // out, which is the model's own request for detecting the language
+    // (mistral_common's TranscriptionRequest without a language).
     const char* prefix = "<s>[INST][BEGIN_AUDIO]";
-    const std::string suffix =
-        !ask.empty() ? std::string("[/INST]") + ask
-                     : std::string("[/INST]lang:") + (language.empty() ? "en" : language) + "[TRANSCRIBE]";
+    std::string suffix = "[/INST]";
+    if (!ask.empty())
+        suffix += ask;
+    else if (language == "auto")
+        suffix += "[TRANSCRIBE]";
+    else
+        suffix += "lang:" + (language.empty() ? std::string("en") : language) + "[TRANSCRIBE]";
 
     int n_pref = 0;
     int32_t* pref_ids = ops.tokenize(ctx, prefix, &n_pref);
@@ -5712,7 +5794,6 @@ static crispasr_session_result* run_voxtral_family(Ctx* ctx, const VoxtralFamily
             std::free(pref_ids);
         if (suf_ids)
             std::free(suf_ids);
-        std::free(audio_embeds);
         delete r;
         return nullptr;
     }
@@ -5722,7 +5803,6 @@ static crispasr_session_result* run_voxtral_family(Ctx* ctx, const VoxtralFamily
     std::free(pref_ids);
     if (!pref_embeds) {
         std::free(suf_ids);
-        std::free(audio_embeds);
         delete r;
         return nullptr;
     }
@@ -5732,7 +5812,6 @@ static crispasr_session_result* run_voxtral_family(Ctx* ctx, const VoxtralFamily
     std::free(suf_ids);
     if (!suf_embeds) {
         std::free(pref_embeds);
-        std::free(audio_embeds);
         delete r;
         return nullptr;
     }
@@ -5742,17 +5821,25 @@ static crispasr_session_result* run_voxtral_family(Ctx* ctx, const VoxtralFamily
     const int total_tokens = n_pref + N_enc + n_suf;
     std::vector<float> spliced((size_t)total_tokens * (size_t)enc_dim);
     std::memcpy(spliced.data(), pref_embeds, (size_t)n_pref * (size_t)enc_dim * sizeof(float));
-    std::memcpy(spliced.data() + (size_t)n_pref * (size_t)enc_dim, audio_embeds,
+    std::memcpy(spliced.data() + (size_t)n_pref * (size_t)enc_dim, audio_embeds.data(),
                 (size_t)N_enc * (size_t)enc_dim * sizeof(float));
     std::memcpy(spliced.data() + (size_t)(n_pref + N_enc) * (size_t)enc_dim, suf_embeds,
                 (size_t)n_suf * (size_t)enc_dim * sizeof(float));
     std::free(pref_embeds);
-    std::free(audio_embeds);
     std::free(suf_embeds);
 
-    // 7. KV-cache prefill. Allow enough room for ~512 new tokens.
-    constexpr int kMaxNewTokens = 512;
-    if (!ops.kv_init(ctx, total_tokens + kMaxNewTokens + 16)) {
+    // 7. KV-cache prefill, with room for the decode budget `max_new`. Voxtral's
+    // LLM has a 32k-token context; refuse rather than run past it (about
+    // 25 min of audio in one call, reachable only with auto-chunking off).
+    constexpr int kVoxtralContext = 32768;
+    if (total_tokens + max_new + 16 > kVoxtralContext) {
+        fprintf(stderr,
+                "crispasr: voxtral: %d prompt + %d decode tokens exceed the %d-token context; enable auto-chunking\n",
+                total_tokens, max_new, kVoxtralContext);
+        delete r;
+        return nullptr;
+    }
+    if (!ops.kv_init(ctx, total_tokens + max_new + 16)) {
         delete r;
         return nullptr;
     }
@@ -5810,7 +5897,7 @@ static crispasr_session_result* run_voxtral_family(Ctx* ctx, const VoxtralFamily
             return lg;
         };
         core_beam_decode::Config bcfg;
-        bcfg.max_new_tokens = kMaxNewTokens;
+        bcfg.max_new_tokens = max_new;
         bcfg.eos_id = ops.eos_id;
         bcfg.vocab_size = out_vocab;
         bcfg.beam_size = beam_size;
@@ -5829,8 +5916,16 @@ static crispasr_session_result* run_voxtral_family(Ctx* ctx, const VoxtralFamily
         // once outside the loop so a fixed seed reproduces the whole sequence;
         // re-seeding per step would make every step draw from the same state.
         std::mt19937_64 rng(seed != 0 ? seed : (uint64_t)std::random_device{}());
-        for (int step = 0; step < kMaxNewTokens; ++step) {
-            const float* last = logits + (size_t)(out_n_tok - 1) * (size_t)out_vocab;
+        // The loop guard bans the token that would continue a repetition loop
+        // and stops the decode once that fails (core/loop_guard.h); a decode
+        // without a loop is byte-identical. CRISPASR_LOOP_GUARD_OFF=1 turns it off.
+        const bool guard_on = !crispasr_env::truthy("CRISPASR_LOOP_GUARD_OFF");
+        core_loop_guard::Guard guard;
+        int step = 0;
+        for (; step < max_new; ++step) {
+            float* last = logits + (size_t)(out_n_tok - 1) * (size_t)out_vocab;
+            if (guard.ban >= 0)
+                last[guard.ban] = -INFINITY;
             int best = core_greedy_decode::argmax(last, out_vocab);
             if (temperature > 0.0f)
                 best = core_greedy_decode::sample_temp(last, out_vocab, temperature, rng);
@@ -5841,9 +5936,12 @@ static crispasr_session_result* run_voxtral_family(Ctx* ctx, const VoxtralFamily
             std::free(logits);
             logits = nullptr;
 
+            if (guard_on && !guard.accept(best, ops.eos_id)) {
+                r->looped = true;
+                break;
+            }
             if (best == ops.eos_id)
                 break;
-
             decode_piece(best, picked_p, generated, toks);
 
             int32_t next_id = best;
@@ -5858,14 +5956,25 @@ static crispasr_session_result* run_voxtral_family(Ctx* ctx, const VoxtralFamily
         }
         if (logits)
             std::free(logits);
+        // A loop the guard broke that still ran to the cap has not been
+        // repaired either.
+        if (step == max_new && guard.kicks > 0)
+            r->looped = true;
+        if (r->looped)
+            fprintf(stderr, "crispasr: voxtral: repetition loop in %.1f s of audio, stopped after %zu tokens\n",
+                    n_samples / 16000.0, toks.size());
     }
 
+    // One context over minutes of audio can fall into an n-gram loop; collapse
+    // it as the granite adapter and the auto-chunk merge do (#218).
     crispasr_session_seg seg;
-    seg.text = std::move(generated);
+    seg.text = core_ngram::fix_loops(generated);
     seg.t0 = 0;
     seg.t1 = (int64_t)((double)n_samples * 100.0 / 16000.0);
     seg.words = emit_words_from_tokens(toks);
     seg.tokens = std::move(toks);
+    filter_words_by_ngram_collapse(seg.words);
+    filter_tokens_by_ngram_collapse(seg.tokens);
     r->segments.push_back(std::move(seg));
     return r;
 }
@@ -5934,6 +6043,63 @@ static crispasr_session_result* transcribe_single(crispasr_session* s, const flo
                                                   const char* language);
 static void session_apply_max_new_tokens(crispasr_session* s, int n);
 
+// Moves a segment's times, and those of its words and tokens, by off_cs.
+static void shift_segment(crispasr_session_seg& seg, int64_t off_cs) {
+    seg.t0 += off_cs;
+    seg.t1 += off_cs;
+    for (auto& w : seg.words) {
+        if (w.t0 >= 0)
+            w.t0 += off_cs;
+        if (w.t1 >= 0)
+            w.t1 += off_cs;
+    }
+    for (auto& t : seg.tokens) {
+        if (t.t0 >= 0)
+            t.t0 += off_cs;
+        if (t.t1 >= 0)
+            t.t1 += off_cs;
+    }
+}
+
+// transcribe_single, but with `split` a piece whose decode stopped in a
+// repetition loop (result->looped) is decoded again in two halves, cut at the
+// quietest 100 ms of its middle third, and a half of 20 s or more that loops
+// again is halved in turn. A loop is a long-context effect: the 346 s window
+// that loops in one voxtral context decodes cleanly in 120 s pieces. Should
+// the halves fail, the looped text is kept rather than nothing. A looped
+// result's token callbacks are held back by transcribe_single and fired here,
+// once, for the text that is kept.
+static crispasr_session_result* transcribe_piece(crispasr_session* s, const float* pcm, int n_samples,
+                                                 const char* language, bool split) {
+    constexpr int SR = 16000, kMinSplit = 20 * SR;
+    crispasr_session_result* r = transcribe_single(s, pcm, n_samples, language);
+    if (!r || !r->looped)
+        return r;
+    if (split && n_samples >= kMinSplit) {
+        const size_t cut =
+            audio_chunking::find_energy_min_split(pcm, (size_t)n_samples / 3, 2 * (size_t)n_samples / 3, SR / 10);
+        fprintf(stderr, "crispasr: decoding %.1f s again as %.1f + %.1f s\n", n_samples / (double)SR, cut / (double)SR,
+                (n_samples - cut) / (double)SR);
+        const auto token_cb = s->token_cb;
+        s->token_cb = nullptr; // the halves' words go out below, with the merged result
+        crispasr_session_result* head = transcribe_piece(s, pcm, (int)cut, language, true);
+        crispasr_session_result* tail = transcribe_piece(s, pcm + cut, n_samples - (int)cut, language, true);
+        s->token_cb = token_cb;
+        if (head && tail) {
+            for (auto& seg : tail->segments) {
+                shift_segment(seg, (int64_t)((double)cut / SR * 100.0));
+                head->segments.push_back(std::move(seg));
+            }
+            head->looped = head->looped || tail->looped;
+            std::swap(r, head);
+        }
+        delete head;
+        delete tail;
+    }
+    _fire_word_callbacks(s, r);
+    return r;
+}
+
 // Long-audio auto-chunking for the session API (fix/session-long-audio).
 //
 // The raw session transcribe is otherwise a single pass over the whole buffer;
@@ -5949,9 +6115,10 @@ static void session_apply_max_new_tokens(crispasr_session* s, int n);
 // grids can't be merged meaningfully); and audio at/under the window. Gate:
 // CRISPASR_SESSION_AUTOCHUNK=0 disables (default on — it fixes a degradation and
 // matches the CLI); CRISPASR_SESSION_CHUNK_SECONDS overrides the window. The
-// default window is a flat 30 s for every backend; CRISPASR_SESSION_PERBACKEND_CHUNK=1
-// opts into per-backend windows (F4: moonshine 20 s) — kept gated because it needs
-// more A/B (regressed the one long clip measured; see session_default_chunk_seconds).
+// default window is 30 s for every backend but voxtral (see session_default_chunk_seconds);
+// CRISPASR_SESSION_PERBACKEND_CHUNK=1 opts into per-backend windows (F4:
+// moonshine 20 s) — kept gated because it needs more A/B (regressed the one
+// long clip measured; see session_default_chunk_seconds).
 static crispasr_session_result* transcribe_autochunk(crispasr_session* s, const float* pcm, int n_samples,
                                                      const char* language) {
     const int SR = 16000;
@@ -5979,11 +6146,11 @@ static crispasr_session_result* transcribe_autochunk(crispasr_session* s, const 
             session_apply_max_new_tokens(s, core_session::compute_piece_max_tokens(s->max_new_tokens_per_second,
                                                                                    s->max_new_tokens_min, n_samples, SR,
                                                                                    saved_tokens));
-            crispasr_session_result* r = transcribe_single(s, pcm, n_samples, language);
+            crispasr_session_result* r = transcribe_piece(s, pcm, n_samples, language, enabled);
             session_apply_max_new_tokens(s, saved_tokens);
             return r;
         }
-        return transcribe_single(s, pcm, n_samples, language);
+        return transcribe_piece(s, pcm, n_samples, language, enabled);
     }
 
     auto ranges =
@@ -5998,11 +6165,11 @@ static crispasr_session_result* transcribe_autochunk(crispasr_session* s, const 
             session_apply_max_new_tokens(s, core_session::compute_piece_max_tokens(s->max_new_tokens_per_second,
                                                                                    s->max_new_tokens_min, n_samples, SR,
                                                                                    saved_tokens));
-            crispasr_session_result* r = transcribe_single(s, pcm, n_samples, language);
+            crispasr_session_result* r = transcribe_piece(s, pcm, n_samples, language, true);
             session_apply_max_new_tokens(s, saved_tokens);
             return r;
         }
-        return transcribe_single(s, pcm, n_samples, language);
+        return transcribe_piece(s, pcm, n_samples, language, true);
     }
     if (ranges.empty()) // every slice was digital silence: nothing to transcribe
         return new crispasr_session_result();
@@ -6016,7 +6183,7 @@ static crispasr_session_result* transcribe_autochunk(crispasr_session* s, const 
                                                                                    s->max_new_tokens_min, (int)(e - b),
                                                                                    SR, saved_tokens));
         }
-        crispasr_session_result* part = transcribe_single(s, pcm + b, (int)(e - b), language);
+        crispasr_session_result* part = transcribe_piece(s, pcm + b, (int)(e - b), language, true);
         if (s->max_new_tokens_per_second > 0.0f) {
             session_apply_max_new_tokens(s, saved_tokens);
         }
@@ -6026,20 +6193,7 @@ static crispasr_session_result* transcribe_autochunk(crispasr_session* s, const 
             merged->backend = part->backend;
         const int64_t off_cs = (int64_t)((double)b / SR * 100.0);
         for (auto& seg : part->segments) {
-            seg.t0 += off_cs;
-            seg.t1 += off_cs;
-            for (auto& w : seg.words) {
-                if (w.t0 >= 0)
-                    w.t0 += off_cs;
-                if (w.t1 >= 0)
-                    w.t1 += off_cs;
-            }
-            for (auto& t : seg.tokens) {
-                if (t.t0 >= 0)
-                    t.t0 += off_cs;
-                if (t.t1 >= 0)
-                    t.t1 += off_cs;
-            }
+            shift_segment(seg, off_cs);
             filter_tokens_by_ngram_collapse(seg.tokens);
             // Chunked long audio can send a short-segment model (moonshine) into
             // an n-gram repetition loop on a hard slice ("I'm sorry, I'm sorry,
@@ -7797,12 +7951,14 @@ static crispasr_session_result* transcribe_single(crispasr_session* s, const flo
 #ifdef CA_HAVE_COHERE_V2
     if (s->backend == "cohere_v2" && s->cohere_v2_ctx) {
         // One language (or "auto": the model detects it but doesn't report it); per-call wins, sticky next.
-        // Transcript mode is the model's default (verbatim) until a session setter exists.
+        // Transcript mode: crispasr_session_set_transcript_mode ("" = the model's default, verbatim).
         const std::string src = lang_set ? lang : s->source_language;
         if (s->beam_size_explicit)
             cohere_v2_set_beam_size(s->cohere_v2_ctx, s->beam_size);
-        cohere_v2_result* cr =
-            cohere_v2_transcribe_ex(s->cohere_v2_ctx, pcm, n_samples, src.empty() ? nullptr : src.c_str(), nullptr);
+        cohere_v2_set_frequency_penalty(s->cohere_v2_ctx, s->frequency_penalty);
+        cohere_v2_result* cr = cohere_v2_transcribe_with_timestamps(
+            s->cohere_v2_ctx, pcm, n_samples, src.empty() ? nullptr : src.c_str(),
+            s->transcript_mode.empty() ? nullptr : s->transcript_mode.c_str(), s->word_timestamps);
         if (!cr) {
             delete r;
             return nullptr;
@@ -8109,15 +8265,20 @@ static crispasr_session_result* transcribe_single(crispasr_session* s, const flo
         ops.token_text = &voxtral_token_text;
         ops.audio_pad_id = 24; // Tekken <audio_pad>
         ops.eos_id = 2;        // Tekken </s>
-        auto* vr = run_voxtral_family(s->voxtral_ctx, ops, pcm, n_samples, lang, s->ask, s->beam_size, s->temperature,
-                                      s->seed);
-        // Fire per-token callbacks from the voxtral result words.
-        if (vr && s->token_cb) {
-            int tok_idx = 0;
-            for (const auto& seg : vr->segments)
-                for (const auto& w : seg.words)
-                    s->token_cb(w.text.c_str(), tok_idx++, s->token_ud);
-        }
+        const std::string eff_lang = lang_set ? lang : (s->source_language.empty() ? "en" : s->source_language);
+        // Decode budget as in the CLI's streamed pipeline, ~8 tokens/s and at
+        // least 512, unless set_max_new_tokens_per_second chose others;
+        // set_max_new_tokens caps it.
+        const int max_new = core_session::compute_piece_max_tokens(
+            s->max_new_tokens_per_second > 0.0f ? s->max_new_tokens_per_second : 8.0f,
+            s->max_new_tokens_min > 0 ? s->max_new_tokens_min : 512, n_samples, 16000, s->max_new_tokens);
+        auto* vr = run_voxtral_family(s->voxtral_ctx, ops, pcm, n_samples, eff_lang, s->ask, s->beam_size,
+                                      s->temperature, s->seed, max_new);
+        // Fire per-token callbacks from the voxtral result words. A looped
+        // result may be decoded again: transcribe_piece fires its callbacks
+        // once it keeps it.
+        if (vr && !vr->looped)
+            _fire_word_callbacks(s, vr);
         return vr;
     }
 #endif
@@ -11329,7 +11490,10 @@ static float* crispasr_session_synthesize_raw_impl(crispasr_session* s, const ch
     if (s->voxtral_tts_ctx) {
         const char* voice = s->voxtral_tts_voice.empty() ? nullptr : s->voxtral_tts_voice.c_str();
         float* pcm = voxtral_tts_synthesize(s->voxtral_tts_ctx, text, voice, out_n_samples);
-        if (!pcm && s->last_synth_error.empty()) {
+        if (!pcm && s->last_synth_error.empty() && voxtral_tts_last_error(s->voxtral_tts_ctx)) {
+            s->last_synth_error =
+                std::string("voxtral-tts synthesis failed — ") + voxtral_tts_last_error(s->voxtral_tts_ctx);
+        } else if (!pcm && s->last_synth_error.empty()) {
             s->last_synth_error = "voxtral-tts synthesis failed — the GGUF may be missing "
                                   "codec.semantic_cb.weight (re-download or set "
                                   "CRISPASR_VOXTRAL_TTS_SEMANTIC_CB)";
@@ -12002,6 +12166,24 @@ CA_EXPORT int crispasr_session_set_hotwords(crispasr_session* s, const char* hot
         }
     }
 #endif
+#ifdef CA_HAVE_COHERE_V2
+    // Cohere Transcribe 2: the same trie, biasing greedy decoding (an empty list clears it).
+    if (s->cohere_v2_ctx) {
+        std::vector<std::string> hw_strings;
+        std::istringstream iss(s->hotwords);
+        std::string token;
+        while (std::getline(iss, token, ',')) {
+            size_t start = token.find_first_not_of(" \t");
+            size_t end = token.find_last_not_of(" \t");
+            if (start != std::string::npos)
+                hw_strings.push_back(token.substr(start, end - start + 1));
+        }
+        std::vector<const char*> ptrs;
+        for (auto& w : hw_strings)
+            ptrs.push_back(w.c_str());
+        cohere_v2_set_hotwords(s->cohere_v2_ctx, ptrs.data(), (int)ptrs.size(), s->hotwords_boost);
+    }
+#endif
 
     // For LLM backends, hotwords are injected into the ask prompt at
     // transcribe time. The stored string is consumed in the transcribe
@@ -12086,6 +12268,50 @@ CA_EXPORT void crispasr_session_translate_text_free(char* text) {
 
 // 0: unavailable, 1: rolling windows, 2: persistent model caches,
 // 3: text-prefix streaming (re-encodes accumulated audio).
+// Stream kind 4 (utterance stream) needs a backend that transcribes speech. ASR is
+// implied by the absence of the non-recognition verbs in the capability table.
+static bool session_is_offline_asr(const crispasr_session* s) {
+    if (!s || s->backend.empty())
+        return false;
+    const std::string runtime = core_backend::canonical_runtime_name(s->backend);
+    for (int i = 0; i < core_backend_caps::k_backend_caps_count; ++i) {
+        const auto& e = core_backend_caps::k_backend_caps[i];
+        if (runtime != e.name)
+            continue;
+        const std::string caps = std::string(",") + e.caps_csv + ",";
+        for (const char* verb : {",tts,", ",separate,", ",piano,", ",tab,", ",pitch,", ",chords,", ",beats,"})
+            if (caps.find(verb) != std::string::npos)
+                return false;
+        return true;
+    }
+    return false;
+}
+
+// One transcription for the utterance stream: the same path as
+// crispasr_session_transcribe_lang, minus the segment callbacks (partials would
+// fire them several times per utterance). Words are seconds relative to `pcm`.
+static bool session_transcribe_for_stream(crispasr_session* s, const std::string& lang, const float* pcm, int n,
+                                          core_utt_stream::Result& out) {
+    const char* l = lang.empty() ? nullptr : lang.c_str();
+    if (!session_language_satisfiable(s, l))
+        return false;
+    crispasr_session_result* r = transcribe_autochunk(s, pcm, n, l);
+    if (!r)
+        return false;
+    apply_session_hygiene(r, !s->hygiene_defer_merge);
+    apply_session_punc_model(s, r);
+    normalize_session_result_utf8(r);
+    out.text.clear();
+    out.words.clear();
+    for (const auto& seg : r->segments) {
+        out.text = core_utt_stream::join(out.text, seg.text);
+        for (const auto& w : seg.words)
+            out.words.push_back({core_utt_stream::trim(w.text), w.t0 / 100.0, w.t1 / 100.0});
+    }
+    crispasr_session_result_free(r);
+    return true;
+}
+
 CA_EXPORT int crispasr_session_stream_kind(crispasr_session* s) {
     if (!s)
         return 0;
@@ -12113,13 +12339,22 @@ CA_EXPORT int crispasr_session_stream_kind(crispasr_session* s) {
 #endif
 #if __has_include("moonshine_streaming.h")
 #ifdef CRISPASR_HAS_ONNX
-    if (s->moonshine_onnx_ctx)
-        return moonshine_onnx_incremental(s->moonshine_onnx_ctx) ? 2 : 0;
+    if (s->moonshine_onnx_ctx && moonshine_onnx_incremental(s->moonshine_onnx_ctx))
+        return 2;
 #endif
     if (s->moonshine_streaming_ctx)
         return 1;
 #endif
-    return 0;
+#ifdef CA_HAVE_HIKARI
+    if (s->hikari_ctx)
+        return 2; // persistent simultaneous-policy session
+#endif
+#ifdef CA_HAVE_PARAKEET
+    if (s->parakeet_ctx)
+        return 1; // rolling window over parakeet_transcribe_ex
+#endif
+    // 4: utterance stream (energy VAD + re-decode) over an offline backend.
+    return session_is_offline_asr(s) ? 4 : 0;
 }
 
 static int crispasr_stream_publish(crispasr_stream* w, const std::string& text) {
@@ -12430,6 +12665,42 @@ CA_EXPORT crispasr_stream* crispasr_session_stream_open(crispasr_session* s, int
         return w;
     }
 #endif
+    // Stream kind 4: any other ASR backend. step_ms paces the partial decodes
+    // (default 1 s); utterances longer than max(length_ms, 20 s) are committed
+    // at a word boundary; keep_ms (at least 0.5 s) is the pre-speech audio kept.
+    if (!translate && session_is_offline_asr(s)) {
+        auto* w = new crispasr_stream();
+        w->n_threads = n_threads;
+        core_utt_stream::Params p;
+        if (step_ms > 0)
+            p.partial_every_s = step_ms / 1000.0;
+        if (length_ms > 20000)
+            p.max_utt_s = length_ms / 1000.0;
+        p.preroll_s = std::max(0.5, keep_ms / 1000.0);
+        auto st = std::make_shared<core_utt_stream::Stream>(
+            [s, lang](const float* pcm, int n, bool /*want_words*/, core_utt_stream::Result& out) {
+                return session_transcribe_for_stream(s, lang, pcm, n, out);
+            },
+            p);
+        w->append = [w, st](const float* pcm, int n, bool flush) {
+            const int rc = st->feed(pcm, n, flush);
+            if (rc < 0)
+                return rc;
+            // committed text is a prefix of text(); it can grow while text() stays the same (a flush
+            // commits the partial), so update it before the change check.
+            w->committed_bytes = (int64_t)st->committed().size();
+            const std::string t = st->text();
+            if (t.empty() || t == w->out_text)
+                return 0;
+            w->out_text = t;
+            w->out_t0_s = 0.0;
+            w->out_t1_s = st->time_s();
+            w->has_output = true;
+            ++w->decode_counter;
+            return 1;
+        };
+        return w;
+    }
     return nullptr;
 }
 
@@ -12497,6 +12768,24 @@ CA_EXPORT int crispasr_session_separate(crispasr_session* s, const float* pcm_st
         return n;
     }
 #endif
+#ifdef CA_HAVE_MT_SIDON
+    if (s->mts_ctx) {
+        // 0 stems is a valid outcome here: nobody speaks in the recording.
+        s->mts_stems.clear();
+        s->mts_n_samples = 0;
+        mt_sidon_result* r = mt_sidon_separate(s->mts_ctx, pcm_stereo, n_samples, /*in_channels=*/2, /*n_speakers=*/0);
+        if (!r)
+            return -1;
+        s->mts_stems.assign((size_t)r->n_sources, std::vector<float>((size_t)r->n_samples * 2));
+        for (int k = 0; k < r->n_sources; k++)
+            for (int i = 0; i < r->n_samples; i++)
+                s->mts_stems[k][2 * (size_t)i] = s->mts_stems[k][2 * (size_t)i + 1] = r->sources[k][i];
+        s->mts_n_samples = r->n_samples;
+        const int n = r->n_sources;
+        mt_sidon_result_free(r);
+        return n;
+    }
+#endif
     return -1;
 }
 
@@ -12523,6 +12812,10 @@ CA_EXPORT int crispasr_session_separate_n_stems(crispasr_session* s) {
     if (!s->vi_stems.empty())
         return (int)s->vi_stems.size();
 #endif
+#ifdef CA_HAVE_MT_SIDON
+    if (!s->mts_stems.empty())
+        return (int)s->mts_stems.size();
+#endif
     return 0;
 }
 
@@ -12548,6 +12841,10 @@ CA_EXPORT const char* crispasr_session_separate_stem_name(crispasr_session* s, i
 #ifdef CA_HAVE_VOICE_ISOLATOR
     if (s->vi_ctx && stem_idx >= 0 && stem_idx < (int)s->vi_stems.size())
         return voice_isolator_source_name(s->vi_ctx, stem_idx);
+#endif
+#ifdef CA_HAVE_MT_SIDON
+    if (stem_idx >= 0 && stem_idx < (int)s->mts_stems.size())
+        return mt_sidon_source_name(stem_idx);
 #endif
     return nullptr;
 }
@@ -12590,6 +12887,13 @@ CA_EXPORT const float* crispasr_session_separate_stem(crispasr_session* s, int s
         return s->vi_stems[stem_idx].data();
     }
 #endif
+#ifdef CA_HAVE_MT_SIDON
+    if (stem_idx >= 0 && stem_idx < (int)s->mts_stems.size()) {
+        if (out_n_samples)
+            *out_n_samples = s->mts_n_samples;
+        return s->mts_stems[stem_idx].data();
+    }
+#endif
     if (out_n_samples)
         *out_n_samples = 0;
     return nullptr;
@@ -12617,6 +12921,10 @@ CA_EXPORT int crispasr_session_separate_sample_rate(crispasr_session* s) {
 #ifdef CA_HAVE_VOICE_ISOLATOR
     if (s->vi_ctx)
         return voice_isolator_sample_rate(s->vi_ctx);
+#endif
+#ifdef CA_HAVE_MT_SIDON
+    if (s->mts_ctx)
+        return mt_sidon_sample_rate(s->mts_ctx);
 #endif
     return 0;
 }
@@ -13523,6 +13831,10 @@ CA_EXPORT void crispasr_session_close(crispasr_session* s) {
     if (s->vi_ctx)
         voice_isolator_free(s->vi_ctx);
 #endif
+#ifdef CA_HAVE_MT_SIDON
+    if (s->mts_ctx)
+        mt_sidon_free(s->mts_ctx);
+#endif
 #ifdef CA_HAVE_RVC_SVC
     if (s->rvc_last)
         rvc_svc_result_free(s->rvc_last);
@@ -14029,6 +14341,30 @@ CA_EXPORT int crispasr_session_set_source_language(crispasr_session* s, const ch
     if (!s)
         return -1;
     s->source_language = (lang ? lang : "");
+    return 0;
+}
+
+// Word timestamps on/off (default on). Backends that compute them with extra work (Cohere
+// Transcribe 2: two encoder heads plus a forced alignment, ~100-180 ms per 25 s on an M1) skip
+// that work when off; their segments then carry no words. Other backends ignore it.
+CA_EXPORT int crispasr_session_set_word_timestamps(crispasr_session* s, int enabled) {
+    if (!s)
+        return -1;
+    s->word_timestamps = enabled != 0;
+    return 0;
+}
+
+// Sticky transcript mode for backends that write more than one kind of transcript.
+// Cohere Transcribe 2: "verbatim" (default; keeps fillers and repetitions) or
+// "clean". "" or NULL restores the default. Returns -2 for an unknown mode; other
+// backends ignore the setting.
+CA_EXPORT int crispasr_session_set_transcript_mode(crispasr_session* s, const char* mode) {
+    if (!s)
+        return -1;
+    const std::string m = mode ? mode : "";
+    if (!m.empty() && m != "verbatim" && m != "clean")
+        return -2;
+    s->transcript_mode = m;
     return 0;
 }
 

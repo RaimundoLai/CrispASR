@@ -3,25 +3,28 @@
 // -l takes one of the model's 14 languages, or "auto" / none for the model's
 // own language detection (it doesn't report the language it picked).
 // --transcript-mode verbatim (default, keeps fillers and repetitions) or clean.
-// Decoding is greedy; long audio is split inside the runtime below the model's
-// 35 s clip limit.
+// Decoding is greedy (--beam-size N for beam search); long audio is split
+// inside the runtime below the model's 35 s clip limit. --hotwords biases
+// greedy decoding toward the listed words.
 
 #include "crispasr_backend.h"
 #include "crispasr_backend_utils.h"
 #include "whisper_params.h"
 
 #include "cohere_v2.h"
+#include "core/asr_context_bias.h"
 
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <string>
+#include <vector>
 
 namespace {
 
 bool wants_word_timestamps(const whisper_params& p) {
-    return !p.no_timestamps || p.output_wts || p.output_jsn || p.output_jsn_full || p.output_srt ||
-           p.output_vtt || p.output_lrc || p.output_csv || p.max_len > 0 || p.split_on_punct || p.diarize;
+    return !p.no_timestamps || p.output_wts || p.output_jsn || p.output_jsn_full || p.output_srt || p.output_vtt ||
+           p.output_lrc || p.output_csv || p.max_len > 0 || p.split_on_punct || p.diarize;
 }
 
 class CohereV2Backend : public CrispasrBackend {
@@ -55,6 +58,9 @@ public:
             fprintf(stderr, "crispasr[cohere_v2]: failed to load model '%s'\n", p.model.c_str());
             return false;
         }
+        apply_hotwords(p);
+        if (!p.hotwords.empty() && p.beam_size > 1 && !p.no_prints)
+            fprintf(stderr, "crispasr[cohere_v2]: --hotwords applies to greedy decoding; ignored with --beam-size\n");
         return true;
     }
 
@@ -68,6 +74,9 @@ public:
             fprintf(stderr, "crispasr[cohere_v2]: language '%s' is not supported by this model\n", lang);
             return out;
         }
+        apply_hotwords(params); // per request in server mode
+        cohere_v2_set_frequency_penalty(ctx_, params.frequency_penalty);
+        cohere_v2_set_chunk_seconds(ctx_, params.chunk_seconds_explicit ? params.chunk_seconds : 0);
         const char* mode = params.transcript_mode.empty() ? nullptr : params.transcript_mode.c_str();
         cohere_v2_result* r =
             cohere_v2_transcribe_with_timestamps(ctx_, samples, n_samples, lang, mode, wants_word_timestamps(params));
@@ -110,6 +119,15 @@ public:
     }
 
 private:
+    // An empty list clears the previous request's words.
+    void apply_hotwords(const whisper_params& p) {
+        const auto hw = core_context_bias::parse_hotwords(p.hotwords);
+        std::vector<const char*> ptrs;
+        for (const auto& s : hw)
+            ptrs.push_back(s.c_str());
+        cohere_v2_set_hotwords(ctx_, ptrs.data(), (int)ptrs.size(), p.hotwords_boost);
+    }
+
     cohere_v2_context* ctx_ = nullptr;
 };
 

@@ -632,6 +632,17 @@ static bool crispasr_model_quantize(const std::string& fname_inp, const std::str
         const char* e = std::getenv("CRISPASR_QWEN3ASR_QUANT_AUDIO");
         return e && *e && *e != '0';
     }();
+    // Qwen3-ASR sub-6-bit recipe (#445): with plain Q4_K across the LLM, R2T2's
+    // first-step logits reach only cos 0.80 vs qwen_asr and, once the model picks
+    // the language itself, 9-14 of 41 FLEURS/JFK clips decode to EMPTY text.
+    // Keeping blk.*.attn_v + blk.*.ffn_down at Q6_K (llama.cpp's Q4_K_M idea) and
+    // the encoder front (audio.conv_out, proj1, proj2) at F16 costs +116 MB on
+    // the 1.7B and gave 0 empties with near-F16 error rates in 10 languages
+    // (CI 47351067730). CRISPASR_QWEN3ASR_PLAIN_Q4=1 restores the old recipe.
+    const bool qwen3asr_plain_q4 = []() {
+        const char* e = std::getenv("CRISPASR_QWEN3ASR_PLAIN_Q4");
+        return e && *e && *e != '0';
+    }();
 
     // Hikari (sbintuitions/hikari-medium): 24-layer causal encoder + 24-layer decoder.
     // Sub-8-bit enc.* compounds per-block drift across the 24 causal self-attention
@@ -908,7 +919,11 @@ static bool crispasr_model_quantize(const std::string& fname_inp, const std::str
     // fallback to legacy Q4_0 — the crudest 4-bit type, not a k-quant — which is
     // the worst place in this model to spend precision. Keeping both at source
     // precision costs ~235 KB on a 251 MB q4_k file (0.09 %).
-    const bool is_sidon = (arch == "sidon");
+    //
+    // MT-Sidon (arch "mtsidon", #675) shares the encoder and the decoder. Its
+    // latent output head (readout.head.2, 1280 x 32) also stays: 32 values per
+    // frame are everything the decoder sees, and the tensor is 80 KB.
+    const bool is_sidon = (arch == "sidon" || arch == "mtsidon");
     if (is_sidon) {
         printf("%s: sidon — keeping the relative-position distance_embedding and the feature "
                "projection at source precision (they are not 256-aligned and would fall back to Q4_0)\n",
@@ -1150,7 +1165,8 @@ static bool crispasr_model_quantize(const std::string& fname_inp, const std::str
             // Sidon: relative-position lookup table + the input feature
             // projection stay at source precision (see the is_sidon note above).
             !(is_sidon && (sname.find("self_attn.distance_embedding.") != std::string::npos ||
-                           sname.find("feature_projection.projection.") != std::string::npos)) &&
+                           sname.find("feature_projection.projection.") != std::string::npos ||
+                           sname == "readout.head.2.weight")) &&
             !(is_higgs && (sname == "token_embd.weight" || sname == "output.weight")) &&
             !(is_miotts && sname.find("codec.") == 0) &&
             !(is_arktts &&
@@ -1293,6 +1309,22 @@ static bool crispasr_model_quantize(const std::string& fname_inp, const std::str
         if (is_qwen3_asr && !qwen3asr_quant_audio && sname.find("audio.") == 0 && should_quantize &&
             ggml_is_quantized(target_types[i]) && target_types[i] != GGML_TYPE_Q8_0) {
             target_types[i] = (ncols % ggml_blck_size(GGML_TYPE_Q8_0) == 0) ? GGML_TYPE_Q8_0 : t->type;
+        }
+
+        // Qwen3-ASR sub-6-bit recipe (see qwen3asr_plain_q4 above).
+        // Keyed on the requested type, not target_types[i]: the audio floor
+        // above has already moved the front-end projections to Q8_0.
+        if (is_qwen3_asr && !qwen3asr_plain_q4 && should_quantize && ggml_is_quantized(qtype) &&
+            qtype != GGML_TYPE_Q8_0 && qtype != GGML_TYPE_Q6_K && ggml_is_quantized(target_types[i])) {
+            const bool llm_sensitive =
+                sname.rfind("blk.", 0) == 0 &&
+                (sname.size() >= 14 &&
+                 (sname.compare(sname.size() - 14, 14, ".attn_v.weight") == 0 ||
+                  (sname.size() >= 16 && sname.compare(sname.size() - 16, 16, ".ffn_down.weight") == 0)));
+            if (llm_sensitive && target_types[i] != GGML_TYPE_Q8_0 && ncols % ggml_blck_size(GGML_TYPE_Q6_K) == 0)
+                target_types[i] = GGML_TYPE_Q6_K;
+            if (sname == "audio.conv_out.weight" || sname == "audio.proj1.weight" || sname == "audio.proj2.weight")
+                target_types[i] = GGML_TYPE_F16;
         }
 
         // Hikari causal encoder Q8_0 floor (see is_hikari note above).

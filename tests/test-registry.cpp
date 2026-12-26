@@ -216,6 +216,7 @@ TEST_CASE("registry: non-permissive supported weights carry policy metadata", "[
         {"omnivoice", "omnivoice-terms", true},
         {"supertonic", "OpenRAIL-M", true},
         {"oruk-fourier-2b", "CC-BY-NC-4.0", true},
+        {"mtsidon", "CC-BY-NC-4.0", true},
     };
     for (const auto& c : cases) {
         CrispasrRegistryEntry e;
@@ -321,6 +322,64 @@ TEST_CASE("registry: the oruk-fourier-2b non-commercial gate actually blocks", "
     REQUIRE(rev.size() == 40);
     REQUIRE(rev.find_first_not_of("0123456789abcdef") == std::string::npos);
     REQUIRE(e.filename == "oruk-fourier-2b-q4_k.gguf");
+}
+
+TEST_CASE("registry: odesa-1-mini is permissive and pinned", "[unit][registry]") {
+    CrispasrRegistryEntry e;
+    REQUIRE(crispasr_registry_lookup("odesa-1-mini", e));
+    REQUIRE(e.filename == "odesa-1-mini-q4_k.gguf");
+
+    // Apache-2.0: -m auto must not ask for a licence acceptance.
+    CrispasrRegistryBundle bundle;
+    REQUIRE(crispasr_registry_default_bundle("odesa-1-mini", bundle));
+    REQUIRE_FALSE(bundle.requires_license_acceptance);
+
+    // Pinned to the published revision, never a moving branch.
+    const std::string url = e.url;
+    REQUIRE(url.find("https://huggingface.co/cstr/odesa-1-mini-GGUF/resolve/") == 0);
+    REQUIRE(url.find("/resolve/main/") == std::string::npos);
+    const auto at = url.find("/resolve/");
+    const std::string rev = url.substr(at + 9, url.find('/', at + 9) - (at + 9));
+    REQUIRE(rev.size() == 40);
+    REQUIRE(rev.find_first_not_of("0123456789abcdef") == std::string::npos);
+}
+
+TEST_CASE("registry: thewhisper is permissive and pinned", "[unit][registry]") {
+    CrispasrRegistryEntry e;
+    REQUIRE(crispasr_registry_lookup("thewhisper", e));
+    REQUIRE(e.filename == "thewhisper-large-v3-turbo-q4_k.bin");
+
+    // CC-BY-4.0: -m auto must not ask for a licence acceptance.
+    CrispasrRegistryBundle bundle;
+    REQUIRE(crispasr_registry_default_bundle("thewhisper", bundle));
+    REQUIRE_FALSE(bundle.requires_license_acceptance);
+
+    // Pinned to the published revision, never a moving branch.
+    const std::string url = e.url;
+    REQUIRE(url.find("https://huggingface.co/cstr/thewhisper-large-v3-turbo-GGML/resolve/") == 0);
+    REQUIRE(url.find("/resolve/main/") == std::string::npos);
+    const auto at = url.find("/resolve/");
+    const std::string rev = url.substr(at + 9, url.find('/', at + 9) - (at + 9));
+    REQUIRE(rev.size() == 40);
+    REQUIRE(rev.find_first_not_of("0123456789abcdef") == std::string::npos);
+}
+
+TEST_CASE("registry: mtsidon brings its diarizer, both pinned", "[unit][registry]") {
+    CrispasrRegistryEntry e;
+    REQUIRE(crispasr_registry_lookup("mtsidon", e));
+    REQUIRE(e.filename == "mt-sidon-q8_0.gguf");
+    REQUIRE(e.companion_filename == "Nemotron-3-Diarization.q8_0.gguf");
+    for (const std::string& url : {e.url, e.companion_url}) {
+        INFO(url);
+        REQUIRE(url.find("/resolve/main/") == std::string::npos);
+        const auto at = url.find("/resolve/");
+        REQUIRE(at != std::string::npos);
+        REQUIRE(url.find('/', at + 9) - (at + 9) == 40);
+    }
+    CrispasrRegistryBundle bundle;
+    REQUIRE(crispasr_registry_default_bundle("mtsidon", bundle));
+    REQUIRE(bundle.requires_license_acceptance);
+    REQUIRE(bundle.artifacts.size() == 2);
 }
 
 TEST_CASE("registry: default bundle rejects unknown backends", "[unit][registry]") {
@@ -745,9 +804,10 @@ TEST_CASE("registry: fill with preferred quant does not crash on any entry (#152
         crispasr_registry_get_at(i, e);
         CrispasrRegistryEntry eq;
         const bool found = crispasr_registry_lookup(e.backend, eq, "q4_k");
-        if (e.backend == "nemotron" || e.backend == "voice-isolator-realtime") {
-            // Only F16 (nemotron) / F16+Q8_0 (realtime voice isolator) are
-            // qualified; manufacturing a Q4 download is rejected.
+        if (e.backend == "nemotron" || e.backend == "voice-isolator-realtime" || e.backend == "mtsidon") {
+            // Only F16 (nemotron) / F16+Q8_0 (realtime voice isolator, MT-Sidon:
+            // its Q4_K fails the predictor-latent parity) are qualified;
+            // manufacturing a Q4 download is rejected.
             REQUIRE_FALSE(found);
             continue;
         }
@@ -938,7 +998,7 @@ TEST_CASE("registry: confucius4-r2t2 is pinned to the published Q4_K revision", 
     CrispasrRegistryEntry e;
     REQUIRE(crispasr_registry_lookup("confucius4-r2t2", e));
     REQUIRE(e.filename == "confucius4-r2t2-q4_k.gguf");
-    REQUIRE(e.url.find("/resolve/6a9aa41833f577a7a2f5d0a2ed61d8250c0c57b4/") != std::string::npos);
+    REQUIRE(e.url.find("/resolve/4daf5d9602fbb044c30ee40b6170f5d43c36ee85/") != std::string::npos);
     REQUIRE(std::string(e.license).find("NetEase Youdao") != std::string::npos);
 }
 

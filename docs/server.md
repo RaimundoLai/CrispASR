@@ -498,8 +498,16 @@ for the backend (a `.gguf` profile wins, as in the consent gate), and a name
 with no file in `--voice-dir` stays a preset/bank name. pocket-tts, tada and
 vibevoice keep their own documented resolution.
 
-Preset-only backends (kokoro, orpheus) interpret `voice` according to their
-own conventions — see `docs/tts.md` for per-backend specifics.
+Kokoro loads a separate GGUF voice pack per speaker. With
+`--voice-dir ./voices`, a request with `"voice": "kokoro-voice-af_heart"`
+selects `./voices/kokoro-voice-af_heart.gguf` — use the exact extensionless
+name reported by `GET /v1/voices`. Changing that name on the next request
+switches packs on the same loaded model (#634); omitting it restores the
+server's startup `--voice` or the normal language/model companion fallback.
+Unknown or unreadable packs fail synthesis instead of reusing the last voice.
+The CLI also accepts an explicit `--voice /path/to/pack.gguf`.
+
+Orpheus interprets `voice` as its own preset name — see `docs/tts.md`.
 
 ### Long-form chunking for /v1/audio/speech
 
@@ -643,6 +651,7 @@ curl http://localhost:8080/v1/audio/separation \
 |---|---|---|
 | `file` | (required) | Audio file upload (multipart). Decoded to stereo at the model's native rate (44100 Hz). |
 | `stems` | `all` | Comma-separated stem subset to return (e.g. `vocals,drums`). |
+| `speakers` | all found | [`mtsidon`](mt-sidon.md) only: restore this many of the most active speakers (1 to 8). |
 
 Response is `multipart/mixed` with one `audio/wav` part per selected stem
 (stereo 16-bit PCM). Each part carries
@@ -650,8 +659,8 @@ Response is `multipart/mixed` with one `audio/wav` part per selected stem
 tag — the audio is the user's own.
 
 Returns `503` when `--separate-model` is not configured, `400` for
-missing/invalid audio or a `stems` filter matching nothing, `500` on
-backend failure.
+missing/invalid audio or a `stems` filter matching nothing, `422` when
+`mtsidon` finds no speaker, `500` on backend failure.
 
 ## Translation endpoint
 
@@ -773,8 +782,13 @@ key when keys are configured (only `/health` is public).
 ## Real-time streaming (WebSocket)
 
 Pass `--ws-port N` to expose a real-time streaming-ASR WebSocket alongside the
-HTTP server (`-1` = off, the default; `0` = HTTP port + 1; `N` = port N). This
-is the server analogue of the CLI `--stream` path.
+HTTP server (`-1` = off, the default; `0` = HTTP port + 1; `N` = port N). Both
+WebSocket listeners bind the same `--host` address as the HTTP server (default
+`127.0.0.1`) and enforce `--api-keys` / `CRISPASR_API_KEYS` when configured
+(accepting `Authorization: Bearer <key>`, `X-API-Key: <key>`, `?api_key=<key>`,
+or `Sec-WebSocket-Protocol: openai-insecure-api-key.<key>`, and returning HTTP
+`401 Unauthorized` before upgrading otherwise). This is the server analogue of
+the CLI `--stream` path.
 
 ```bash
 crispasr --server -m ggml-base.en.bin --backend whisper --ws-port 0
